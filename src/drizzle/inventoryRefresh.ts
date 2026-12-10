@@ -52,7 +52,7 @@ export const refreshCatalogInventory = async (input: {
       sync_generation: generation,
       sync_started_at: startedAt,
       sync_lease_expires_at: new Date(startedAt.getTime() + LEASE_MS),
-      settings: sql`coalesce(${commerceCatalogSources.settings},'{}'::jsonb) || jsonb_build_object(${reportKey}::text, ${JSON.stringify({ status: "running", runId: generation, startedAt: startedAt.toISOString() })}::jsonb)`,
+      settings: sql`coalesce(${commerceCatalogSources.settings},'{}'::jsonb) || jsonb_build_object(${reportKey}::text, ${JSON.stringify({ status: "running", runId: generation, startedAt: startedAt.toISOString() })}::text::jsonb)`,
     })
     .where(
       and(
@@ -143,11 +143,11 @@ export const refreshCatalogInventory = async (input: {
               )
               .map(
                 (variant) =>
-                  sql`(${variant.id}::text,${observation.available}::boolean,${observation.quantity ?? null}::integer,${JSON.stringify(observation)}::jsonb)`,
+                  sql`(${variant.id}::text,${observation.available}::boolean,${observation.quantity ?? null}::integer,${JSON.stringify(observation)}::text::jsonb)`,
               ),
           );
           if (values.length)
-            await tx.execute(
+            await tx.execute<never>(
               sql`update ${commerceProductVariants} set available=incoming.available, inventory_quantity=incoming.quantity, inventory_policy='external', metadata=jsonb_set(coalesce(${commerceProductVariants.metadata},'{}'::jsonb),'{supplierStock}',incoming.observation), updated_at=now() from (values ${sql.join(values, sql`,`)}) as incoming(id,available,quantity,observation) where ${commerceProductVariants.id}=incoming.id and ${commerceProductVariants.source_id}=${input.sourceId} and ${commerceProductVariants.supplier_sku}=incoming.observation->>'supplierSku' and (coalesce(${commerceProductVariants.metadata}->'supplierStock'->>'observedAt','') <= coalesce(incoming.observation->>'observedAt',''))`,
             );
           await tx

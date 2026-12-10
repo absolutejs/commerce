@@ -154,7 +154,8 @@ export const createStorefrontAftercareEscalationService = (options: {
     const ownerFilter = ownerKey
       ? sql`AND cases.owner_key = ${ownerKey}`
       : sql``;
-    const outcomeRows = await options.db.execute(sql`
+    const outcomeRows = await options.db.execute<OutcomeRow>(
+      sql`
       WITH evidence_cases AS (
         SELECT DISTINCT case_id
         FROM ${commerceStorefrontCaseEvidenceSubmissions}
@@ -176,8 +177,11 @@ export const createStorefrontAftercareEscalationService = (options: {
       FROM ${commerceStorefrontCases} cases
       LEFT JOIN evidence_cases ON evidence_cases.case_id = cases.id
       WHERE cases.kind = 'dispute' ${ownerFilter}
-    `);
-    const acknowledgementRows = await options.db.execute(sql`
+    `,
+      "objects",
+    );
+    const acknowledgementRows = await options.db.execute<AcknowledgementRow>(
+      sql`
       SELECT
         COUNT(*) FILTER (WHERE status = 'acknowledged')::int AS acknowledged,
         COUNT(*) FILTER (WHERE status = 'open')::int AS open,
@@ -186,11 +190,11 @@ export const createStorefrontAftercareEscalationService = (options: {
           FILTER (WHERE acknowledged_at IS NOT NULL) AS average_minutes
       FROM ${commerceStorefrontCaseEscalations}
       WHERE true ${ownerKey ? sql`AND owner_key = ${ownerKey}` : sql``}
-    `);
-    const [outcomes] = Array.from(outcomeRows as unknown as OutcomeRow[]);
-    const [acknowledgement] = Array.from(
-      acknowledgementRows as unknown as AcknowledgementRow[],
+    `,
+      "objects",
     );
+    const [outcomes] = outcomeRows;
+    const [acknowledgement] = acknowledgementRows;
 
     return {
       acknowledgement: {
