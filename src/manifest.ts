@@ -32,7 +32,7 @@ export const manifest = defineManifest<Record<never, never>, CommerceDb>()({
     peers: [
       {
         name: "drizzle-orm",
-        range: ">=1.0.0-rc.4 <2",
+        range: ">=1.0.0-rc.6 <2",
         reason: "order/inventory tables and queries (the ./drizzle subpath)",
       },
     ],

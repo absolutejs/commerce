@@ -5,6 +5,16 @@
 		{
 			"changes": [
 				{
+					"kind": "changed",
+					"summary": "Declare standalone provider slots and payment input for storefront checkout diagnostics."
+				}
+			],
+			"date": "2026-12-16",
+			"version": "0.40.1-beta.66"
+		},
+		{
+			"changes": [
+				{
 					"kind": "fixed",
 					"summary": "Exported commerce tables are assignable to PgTable under drizzle-orm 1.0.0-rc.6 again; previously their published types carried rc.4's table config and every consumer on rc.6 failed to type-check. Dispute escalation analytics now read their aggregate rows with drizzle's objects execute mode instead of casting the driver's raw response, which is not a row array on node-postgres so analytics threw, and inventory refresh sends its JSON reports as text cast to jsonb",
 					"symbols": [

@@ -271,3 +271,11 @@ preserves successful observations on partial failures, and records progress/resu
 in source settings under `inventoryRefresh`. Use the application's existing sync
 scheduler to invoke it according to an explicit source/account policy. Catalog
 refreshes retain newer dedicated stock observations when the catalog omits stock.
+
+### Check provider wiring
+
+Use `absolute doctor --commerce` or `bunx @absolutejs/doctor --commerce`
+with Doctor 0.15. Direct Stripe, EasyPost and Resend calls are independent.
+Only the payment provider goes in createStorefrontCheckout's payment field.
+Doctor checks declared contracts and literal inputs without calling vendors.
+Custom providers and dynamic secrets need runtime verification.
