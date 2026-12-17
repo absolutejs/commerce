@@ -5,6 +5,19 @@
 		{
 			"changes": [
 				{
+					"kind": "fixed",
+					"summary": "Serialize checkout updates, verify Stripe settlement on receipt replay and preserve paid status across late deliveries.",
+					"symbols": [
+						"createStorefrontPaymentService"
+					]
+				}
+			],
+			"date": "2026-12-17",
+			"version": "0.40.1-beta.67"
+		},
+		{
+			"changes": [
+				{
 					"kind": "changed",
 					"summary": "Declare standalone provider slots and payment input for storefront checkout diagnostics."
 				}

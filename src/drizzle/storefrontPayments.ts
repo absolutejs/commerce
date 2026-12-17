@@ -278,29 +278,46 @@ export const createStorefrontPaymentService = (options: {
     const intentId = event.session.metadata.checkoutIntentId;
     if (!intentId || event.session.metadata.ownerKey !== ownerKey)
       throw new StorefrontPaymentError("payment_event_invalid");
-    const [intent] = await options.db
-      .select()
-      .from(commerceCheckoutIntents)
-      .where(
-        and(
-          eq(commerceCheckoutIntents.id, intentId),
-          eq(commerceCheckoutIntents.owner_key, ownerKey),
-          eq(commerceCheckoutIntents.installation_id, installed.id),
-        ),
-      )
-      .limit(1);
-    if (!intent) throw new StorefrontPaymentError("checkout_not_found");
-    if (intent.provider_session_id !== event.session.id)
-      throw new StorefrontPaymentError("checkout_provider_mismatch");
-    if (
+    // Replay can load receipts normalized before delayed payment support.
+    const stripe =
+      installed.provider.toLowerCase() === "stripe" ||
+      event.type.startsWith("checkout.session.");
+    const complete =
       event.isComplete &&
-      (event.session.amountTotalCents !== intent.quote.subtotalCents ||
-        event.session.currency?.toUpperCase() !==
-          intent.quote.currency.toUpperCase())
-    )
-      throw new StorefrontPaymentError("payment_amount_mismatch");
-    if (known) return { duplicate: true, status: intent.status };
+      !event.isFailed &&
+      (!stripe ||
+        ((event.type === "checkout.session.completed" ||
+          event.type === "checkout.session.async_payment_succeeded") &&
+          event.session.status !== "expired" &&
+          (event.session.paymentStatus === "paid" ||
+            (event.session.paymentStatus === "no_payment_required" &&
+              event.session.amountTotalCents === 0))));
+    // Serialize different event IDs for the same intent, including late failures.
     return options.db.transaction(async (transaction) => {
+      const [intent] = await transaction
+        .select()
+        .from(commerceCheckoutIntents)
+        .where(
+          and(
+            eq(commerceCheckoutIntents.id, intentId),
+            eq(commerceCheckoutIntents.owner_key, ownerKey),
+            eq(commerceCheckoutIntents.installation_id, installed.id),
+          ),
+        )
+        .limit(1)
+        .for("update");
+      if (!intent) throw new StorefrontPaymentError("checkout_not_found");
+      if (intent.provider_session_id !== event.session.id)
+        throw new StorefrontPaymentError("checkout_provider_mismatch");
+      if (
+        complete &&
+        (event.session.amountTotalCents !== intent.quote.subtotalCents ||
+          event.session.currency?.toUpperCase() !==
+            intent.quote.currency.toUpperCase())
+      )
+        throw new StorefrontPaymentError("payment_amount_mismatch");
+      if (known) return { duplicate: true, status: intent.status };
+
       const [accepted] = await transaction
         .insert(commercePaymentEvents)
         .values({
@@ -313,16 +330,14 @@ export const createStorefrontPaymentService = (options: {
         .onConflictDoNothing()
         .returning({ id: commercePaymentEvents.id });
       if (!accepted) return { duplicate: true, status: intent.status };
-      const status = event.isComplete
-        ? "paid"
-        : event.isFailed
-          ? "failed"
-          : intent.status;
+      if (intent.status === "paid" || (!complete && !event.isFailed))
+        return { duplicate: false, status: intent.status };
+      const status = complete ? "paid" : "failed";
       await transaction
         .update(commerceCheckoutIntents)
         .set({ status, updated_at: new Date() })
         .where(eq(commerceCheckoutIntents.id, intent.id));
-      if (!event.isComplete) return { duplicate: false, status };
+      if (!complete) return { duplicate: false, status };
       const [order] = await transaction
         .insert(commerceStorefrontOrders)
         .values({
@@ -1077,7 +1092,12 @@ export const createStorefrontPaymentService = (options: {
             status: "open",
             updated_at: new Date(),
           })
-          .where(eq(commerceCheckoutIntents.id, intent.id));
+          .where(
+            and(
+              eq(commerceCheckoutIntents.id, intent.id),
+              isNull(commerceCheckoutIntents.checkout_result),
+            ),
+          );
 
         return { ...result, checkoutIntentId: intent.id };
       } catch (error) {

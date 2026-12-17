@@ -279,3 +279,7 @@ with Doctor 0.15. Direct Stripe, EasyPost and Resend calls are independent.
 Only the payment provider goes in createStorefrontCheckout's payment field.
 Doctor checks declared contracts and literal inputs without calling vendors.
 Custom providers and dynamic secrets need runtime verification.
+
+## Delayed payments
+
+The payment service serializes webhook updates per checkout. Late failures cannot reopen a paid order. It checks settlement again when processing older Stripe receipts. Review orders processed by older versions against provider settlement records before fulfillment. Upgrading leaves historical orders unchanged.
