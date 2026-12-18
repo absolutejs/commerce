@@ -1848,7 +1848,7 @@ export const createStorefrontPaymentReconciliation = (options: {
         if (!jobs.length) return "missing_job";
         if (
           jobs.length > 1 ||
-          jobs[0]!.attempts > 1 ||
+          (jobs[0]!.status === "pending" && jobs[0]!.attempts > 1) ||
           ["quarantined", "failed", "retry"].includes(jobs[0]!.status)
         )
           return "duplicate_risk";
@@ -1863,6 +1863,8 @@ export const createStorefrontPaymentReconciliation = (options: {
           Date.now() - job.updated.getTime() >= stale
         )
           return "stalled";
+        if (job.status === "complete" && order.status === "fulfilled")
+          return "matched";
         if (!["submitted", "processing", "pending"].includes(job.status))
           return "conflict";
         return "matched";

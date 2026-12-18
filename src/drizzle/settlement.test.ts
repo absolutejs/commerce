@@ -26,6 +26,7 @@ async function setup(pg: PGlite) {
     orders,
     installs,
     events,
+    schema.commerceFulfillmentAccounts,
     schema.commercePaymentEvents,
     schema.commercePaymentWebhookConnections,
     schema.commercePaymentWebhookReceipts,
@@ -415,5 +416,265 @@ test(
         ).toEqual(["matched", "stalled"]);
       },
     ),
+  30000,
+);
+
+import { createStorefrontFulfillmentService } from "./storefrontFulfillment";
+async function ready({
+  db,
+  orders,
+  jobs,
+  ownerKey,
+  installationId,
+  checkoutIntentId,
+}: Awaited<ReturnType<typeof setup>>) {
+  const id = crypto.randomUUID();
+  await db.insert(schema.commerceFulfillmentAccounts).values({
+    provider: "customcat",
+    label: "test",
+    owner_key: ownerKey,
+    status: "enabled",
+    secret_alias: "key",
+  });
+  await db.insert(orders).values({
+    id,
+    owner_key: ownerKey,
+    catalog_id: crypto.randomUUID(),
+    intent_id: checkoutIntentId,
+    installation_id: installationId,
+    provider_session_id: "cs_test",
+    amount_cents: 500,
+    lines: [],
+    currency: "USD",
+  });
+  const [job] = await db
+    .insert(jobs)
+    .values({ order_id: id, payload: {} })
+    .returning();
+  return {
+    ownerKey,
+    jobId: job!.id,
+    expectedExternalOrderId: "PO",
+    expectedProviderOrderId: "CC",
+    operatorId: "ops",
+  };
+}
+const shippingResult = {
+  providerOrderId: "CC",
+  externalOrderId: "PO",
+  status: "accepted",
+  tracking: [],
+  raw: { secret: "PRIVATE_MARKER" },
+} as const;
+function fulfillmentOptions(db: Awaited<ReturnType<typeof setup>>["db"]) {
+  let submitted = 0,
+    reads = 0,
+    clock = Date.now() + 5000;
+  const provider = {
+    id: "customcat",
+    async validateOrder() {
+      return { valid: true, errors: [] };
+    },
+    async submitOrder() {
+      submitted++;
+      throw Error("timeout");
+    },
+    async getOrder() {
+      throw Error("unexpected");
+    },
+    async getOrderByExternalId() {
+      reads++;
+      return { ...shippingResult, tracking: [] };
+    },
+  };
+  const options = {
+    db,
+    enabled: true,
+    allowRecovery: true,
+    credentialAvailable: async () => true,
+    leaseMs: 1000,
+    reconcileMs: 500,
+    now: () => new Date(clock),
+    prepare: async () => ({
+      externalOrderId: "PO",
+      lines: [],
+      recipient: {
+        firstName: "a",
+        lastName: "b",
+        address1: "street",
+        city: "city",
+        country: "US",
+        postalCode: "12345",
+      },
+    }),
+    providerFor: async () => provider,
+  };
+  return {
+    options,
+    provider,
+    advance: () => {
+      clock += 2000;
+    },
+    submitted: () => submitted,
+    reads: () => reads,
+  };
+}
+test(
+  "an ambiguous submission cannot be retried and can only be adopted by exact identity",
+  () =>
+    fixture(async (data) => {
+      const input = await ready(data),
+        { db, jobs, orders, events, ownerKey } = data;
+      const { options, provider, advance, submitted, reads } =
+        fulfillmentOptions(db);
+      const service = createStorefrontFulfillmentService(options);
+      expect((await service.runCycle("one"))[0]?.status).toBe("quarantined");
+      await expect(service.retry(ownerKey, input.jobId)).rejects.toThrow(
+        "job_not_retryable",
+      );
+      const audit = await service.audit({ ownerKey });
+      expect(audit.evidence.counts).toEqual({ recoverable: 1 });
+      expect(JSON.stringify(audit.evidence)).not.toContain(input.jobId);
+      expect(await service.inspect({ ...input, ownerKey: "other" })).toBe(
+        "conflict",
+      );
+      expect(reads()).toBe(1);
+      await expect(
+        createStorefrontFulfillmentService({
+          ...options,
+          allowRecovery: false,
+        }).recover(input),
+      ).rejects.toThrow();
+      expect(
+        await service.recover({ ...input, expectedProviderOrderId: "other" }),
+      ).toBe("conflict");
+      const original = provider.getOrderByExternalId;
+      provider.getOrderByExternalId = async () => {
+        throw Error("uncertain");
+      };
+      expect(await service.recover(input)).toBe("unavailable");
+      provider.getOrderByExternalId = async () => ({
+        ...shippingResult,
+        externalOrderId: "other",
+      });
+      expect(await service.recover(input)).toBe("conflict");
+      provider.getOrderByExternalId = original;
+      expect(await db.select().from(events)).toHaveLength(0);
+      expect(await service.recover(input)).toBe("recovered");
+      expect(await service.recover(input)).toBe("matched");
+      expect((await db.select().from(events))[0].payload.operatorId).toBe(
+        "ops",
+      );
+      advance();
+      await service.runCycle("one");
+      expect(await service.inspect(input)).toBe("matched");
+      advance();
+      provider.getOrderByExternalId = async () => ({
+        ...shippingResult,
+        status: "shipped",
+        tracking: [{ trackingNumber: "T" }],
+      });
+      expect((await service.runCycle("one"))[0]?.status).toBe("complete");
+      expect((await db.select().from(orders))[0].status).toBe("fulfilled");
+      const [job] = await db.select().from(jobs);
+      expect(job.result.recovery.operatorId).toBe("ops");
+      expect(job.result.raw).toBeUndefined();
+      expect(submitted()).toBe(1);
+      expect(await service.inspect(input)).toBe("matched");
+      await expect(
+        service.quarantine(ownerKey, input.jobId, "late"),
+      ).rejects.toThrow();
+    }),
+  30000,
+);
+test(
+  "a worker cannot overwrite quarantine or revive a refunded order",
+  () =>
+    fixture(async (data) => {
+      const input = await ready(data),
+        { db, orders, ownerKey, jobs } = data;
+      const { options, provider } = fulfillmentOptions(db);
+      const service = createStorefrontFulfillmentService(options);
+      provider.submitOrder = async () => {
+        await service.quarantine(ownerKey, input.jobId, "operator");
+        return shippingResult;
+      };
+      expect((await service.runCycle("one"))[0]?.status).toBe("stale");
+      expect((await db.select().from(jobs))[0].status).toBe("quarantined");
+      provider.getOrderByExternalId = async () => {
+        await db.update(orders).set({ status: "refunded" });
+        return shippingResult;
+      };
+      expect(await service.recover(input)).toBe("conflict");
+      expect((await db.select().from(orders))[0].status).toBe("refunded");
+      expect((await db.select().from(jobs))[0].status).toBe("quarantined");
+    }),
+  30000,
+);
+test(
+  "preflight failures can retry and lease expiry cannot overwrite the next generation",
+  () =>
+    fixture(async (data) => {
+      const input = await ready(data),
+        { db, ownerKey, jobs } = data;
+      const { options, provider, advance } = fulfillmentOptions(db);
+      const service = createStorefrontFulfillmentService(options);
+      const validate = provider.validateOrder;
+      provider.validateOrder = async () => ({
+        valid: false,
+        errors: [{ message: "invalid" }],
+      });
+      expect((await service.runCycle("same"))[0]?.status).toBe("failed");
+      expect(await service.inspect(input)).toBe("retryable");
+      await service.retry(ownerKey, input.jobId);
+      provider.validateOrder = validate;
+      provider.submitOrder = async () => {
+        advance();
+        await service.runCycle("same");
+        return shippingResult;
+      };
+      expect((await service.runCycle("same"))[0]?.status).toBe("stale");
+      expect((await db.select().from(jobs))[0].status).toBe("quarantined");
+      expect(await service.recover(input)).toBe("recovered");
+    }),
+  30000,
+);
+test(
+  "route multiple installations explicitly and guard a duplicated PO before submission",
+  () =>
+    fixture(async (data) => {
+      const input = await ready(data);
+      const { db, ownerKey, jobs, orders } = data;
+      const { options, submitted } = fulfillmentOptions(db);
+      const [account] = await db
+        .select()
+        .from(schema.commerceFulfillmentAccounts);
+      await db.insert(schema.commerceFulfillmentAccounts).values({
+        provider: "dubow",
+        owner_key: ownerKey,
+        label: "second",
+        status: "enabled",
+      });
+      const service = createStorefrontFulfillmentService(options);
+      expect((await service.runCycle("one"))[0]?.status).toBe("failed");
+      expect(submitted()).toBe(0);
+      const routed = createStorefrontFulfillmentService({
+        ...options,
+        installationFor: async () => account!.id,
+      });
+      await routed.retry(ownerKey, input.jobId);
+      expect((await routed.runCycle("one"))[0]?.status).toBe("quarantined");
+      const [order] = await db.select().from(orders);
+      const other = crypto.randomUUID();
+      await db.insert(orders).values({
+        ...order!,
+        id: other,
+        intent_id: crypto.randomUUID(),
+        provider_session_id: "different",
+      });
+      await db.insert(jobs).values({ order_id: other, payload: {} });
+      expect((await routed.runCycle("two"))[0]?.status).toBe("failed");
+      expect(submitted()).toBe(1);
+    }),
   30000,
 );

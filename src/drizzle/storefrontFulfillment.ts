@@ -3,7 +3,18 @@ import type {
   FulfillmentOrderRequest,
   FulfillmentProvider,
 } from "../core/fulfillment";
-import { and, asc, eq, inArray, isNull, lte, or } from "drizzle-orm";
+import {
+  and,
+  asc,
+  eq,
+  gt,
+  inArray,
+  isNull,
+  lte,
+  ne,
+  or,
+  sql,
+} from "drizzle-orm";
 import type { CommerceDb } from "./queries";
 import {
   commerceFulfillmentAccounts,
@@ -80,6 +91,8 @@ export class StorefrontFulfillmentError extends Error {
       | "installation_not_found"
       | "job_not_found"
       | "job_not_retryable"
+      | "stale_job"
+      | "provider_mismatch"
       | "order_invalid",
   ) {
     super(`Storefront fulfillment failed (${code})`);
@@ -94,6 +107,9 @@ export const createStorefrontFulfillmentService = (options: {
   credentialAvailable: (ownerKey: string, alias: string) => Promise<boolean>;
   db: CommerceDb;
   enabled?: boolean;
+  allowRecovery?: boolean;
+  /** Required for new jobs when the owner has multiple enabled accounts. */
+  installationFor?: (order: StorefrontFulfillmentOrder) => Promise<string>;
   leaseMs?: number;
   now?: () => Date;
   prepare: (input: {
@@ -110,8 +126,15 @@ export const createStorefrontFulfillmentService = (options: {
   const leaseMs = options.leaseMs ?? DEFAULT_LEASE_MS;
   const now = options.now ?? (() => new Date());
   const reconcileMs = options.reconcileMs ?? DEFAULT_RECONCILE_MS;
+  if (
+    !Number.isSafeInteger(leaseMs) ||
+    leaseMs < 1 ||
+    !Number.isSafeInteger(reconcileMs) ||
+    reconcileMs < 1
+  )
+    throw Error("Invalid fulfillment intervals");
   const installation = async (ownerKey: string, installationId?: string) => {
-    const [row] = await options.db
+    const [row, other] = await options.db
       .select()
       .from(commerceFulfillmentAccounts)
       .where(
@@ -119,10 +142,11 @@ export const createStorefrontFulfillmentService = (options: {
           eq(commerceFulfillmentAccounts.owner_key, ownerKey),
           ...(installationId
             ? [eq(commerceFulfillmentAccounts.id, installationId)]
-            : []),
+            : [eq(commerceFulfillmentAccounts.status, "enabled")]),
         ),
       )
-      .limit(1);
+      .limit(2);
+    if (other) throw new StorefrontFulfillmentError("provider_mismatch");
     if (!row) throw new StorefrontFulfillmentError("installation_not_found");
 
     return row satisfies StorefrontFulfillmentInstallation;
@@ -138,8 +162,21 @@ export const createStorefrontFulfillmentService = (options: {
 
     return row;
   };
-  const release = (jobId: string, values: Record<string, unknown>) =>
-    options.db
+  const jobs = commerceStorefrontFulfillmentJobs;
+  // Attempts are a generation counter. A reused worker ID cannot finish an older lease.
+  const held = (job: StorefrontFulfillmentJob) =>
+    and(
+      eq(jobs.id, job.id),
+      eq(jobs.attempts, job.attempts),
+      eq(jobs.status, "processing"),
+      eq(jobs.worker_id, job.worker_id!),
+      gt(jobs.lease_expires_at, now()),
+    );
+  const release = async (
+    job: StorefrontFulfillmentJob,
+    values: Record<string, unknown>,
+  ) => {
+    const [saved] = await options.db
       .update(commerceStorefrontFulfillmentJobs)
       .set({
         ...values,
@@ -147,7 +184,10 @@ export const createStorefrontFulfillmentService = (options: {
         updated_at: now(),
         worker_id: null,
       })
-      .where(eq(commerceStorefrontFulfillmentJobs.id, jobId));
+      .where(held(job))
+      .returning({ id: jobs.id });
+    if (!saved) throw new StorefrontFulfillmentError("stale_job");
+  };
   const claim = async (workerId: string) => {
     const timestamp = now();
     await options.db
@@ -202,6 +242,11 @@ export const createStorefrontFulfillmentService = (options: {
           and(
             eq(commerceStorefrontFulfillmentJobs.id, candidate.id),
             eq(commerceStorefrontFulfillmentJobs.status, candidate.status),
+            eq(jobs.attempts, candidate.attempts),
+            or(
+              isNull(jobs.next_attempt_at),
+              lte(jobs.next_attempt_at, timestamp),
+            ),
           ),
         )
         .returning();
@@ -220,11 +265,69 @@ export const createStorefrontFulfillmentService = (options: {
 
     return row as StorefrontFulfillmentOrder;
   };
+  const unique = async (
+    db: CommerceDb,
+    installationId: string,
+    jobId: string,
+    reference: string,
+    providerId?: string,
+  ) => {
+    const [other] = await db
+      .select({ id: jobs.id })
+      .from(jobs)
+      .where(
+        and(
+          eq(jobs.installation_id, installationId),
+          ne(jobs.id, jobId),
+          or(
+            sql`${jobs.request}->>'externalOrderId' = ${reference}`,
+            providerId ? eq(jobs.provider_order_id, providerId) : undefined,
+          ),
+        ),
+      )
+      .limit(1);
+    return !other;
+  };
+  const matches = (job: StorefrontFulfillmentJob, result: FulfillmentOrder) =>
+    !!job.request?.externalOrderId.trim() &&
+    result.externalOrderId === job.request.externalOrderId &&
+    !!result.providerOrderId?.trim() &&
+    (!job.provider_order_id ||
+      job.provider_order_id === result.providerOrderId ||
+      (job.provider_order_id === job.request.externalOrderId &&
+        job.result?.externalOrderId === result.externalOrderId &&
+        job.result?.providerOrderId === job.request.externalOrderId)) &&
+    [
+      "pending",
+      "accepted",
+      "in_production",
+      "partially_shipped",
+      "shipped",
+      "cancelled",
+      "failed",
+    ].includes(result.status) &&
+    Array.isArray(result.tracking);
+  const read = async (
+    provider: FulfillmentProvider,
+    job: StorefrontFulfillmentJob,
+  ) => {
+    const key = job.request?.externalOrderId;
+    if (!key?.trim()) throw new StorefrontFulfillmentError("provider_mismatch");
+    if (provider.getOrderByExternalId)
+      return provider.getOrderByExternalId(key);
+    if (!job.provider_order_id)
+      throw new StorefrontFulfillmentError("provider_mismatch");
+    return provider.getOrder(job.provider_order_id);
+  };
   const retainResult = async (
     job: StorefrontFulfillmentJob,
     result: FulfillmentOrder,
     ownerKey: string,
+    installation: StorefrontFulfillmentInstallation,
+    recovery?: { operatorId: string },
   ) => {
+    if (!matches(job, result))
+      throw new StorefrontFulfillmentError("provider_mismatch");
     const terminal = ["cancelled", "failed", "shipped"].includes(result.status);
     const status =
       result.status === "cancelled"
@@ -235,7 +338,54 @@ export const createStorefrontFulfillmentService = (options: {
             ? "complete"
             : "submitted";
     await options.db.transaction(async (transaction) => {
-      await transaction
+      if (!job.installation_id)
+        throw new StorefrontFulfillmentError("provider_mismatch");
+      const account = commerceFulfillmentAccounts;
+      const [active] = await transaction
+        .select()
+        .from(account)
+        .where(
+          and(
+            eq(account.id, job.installation_id),
+            eq(account.owner_key, ownerKey),
+            eq(account.status, "enabled"),
+          ),
+        )
+        .limit(1)
+        .for("update");
+      if (
+        !active ||
+        !(await unique(
+          transaction,
+          active.id,
+          job.id,
+          result.externalOrderId,
+          result.providerOrderId,
+        ))
+      )
+        throw new StorefrontFulfillmentError("provider_mismatch");
+      if (
+        active.provider !== installation.provider ||
+        active.secret_alias !== installation.secret_alias ||
+        active.updated_at.getTime() !== installation.updated_at.getTime()
+      )
+        throw new StorefrontFulfillmentError("stale_job");
+      const previous = (
+        job.result as (FulfillmentOrder & { recovery?: unknown }) | null
+      )?.recovery;
+      const audit = recovery
+        ? { operatorId: recovery.operatorId, at: now().toISOString() }
+        : previous;
+      const stored = {
+        providerOrderId: result.providerOrderId,
+        externalOrderId: result.externalOrderId,
+        tracking: result.tracking,
+        status: result.status,
+        costCents: result.costCents,
+        currency: result.currency,
+        ...(audit ? { recovery: audit } : {}),
+      };
+      const [saved] = await transaction
         .update(commerceStorefrontFulfillmentJobs)
         .set({
           completed_at: terminal ? now() : null,
@@ -245,13 +395,29 @@ export const createStorefrontFulfillmentService = (options: {
             ? null
             : new Date(now().getTime() + reconcileMs),
           provider_order_id: result.providerOrderId,
-          result,
+          result: stored,
           status,
           updated_at: now(),
           worker_id: null,
         })
-        .where(eq(commerceStorefrontFulfillmentJobs.id, job.id));
-      await transaction
+        .where(
+          recovery
+            ? and(
+                eq(jobs.id, job.id),
+                eq(jobs.order_id, job.order_id),
+                eq(jobs.status, job.status),
+                eq(jobs.attempts, job.attempts),
+                eq(jobs.installation_id, installation.id),
+                eq(jobs.request, job.request!),
+                job.provider_order_id
+                  ? eq(jobs.provider_order_id, job.provider_order_id)
+                  : isNull(jobs.provider_order_id),
+              )
+            : held(job),
+        )
+        .returning({ id: jobs.id });
+      if (!saved) throw new StorefrontFulfillmentError("stale_job");
+      const [changed] = await transaction
         .update(commerceStorefrontOrders)
         .set({
           status:
@@ -262,7 +428,19 @@ export const createStorefrontFulfillmentService = (options: {
                 : "fulfillment_submitted",
           updated_at: now(),
         })
-        .where(eq(commerceStorefrontOrders.id, job.order_id));
+        .where(
+          and(
+            eq(commerceStorefrontOrders.id, job.order_id),
+            eq(commerceStorefrontOrders.owner_key, ownerKey),
+            inArray(commerceStorefrontOrders.status, [
+              "paid",
+              "fulfillment_submitted",
+              "fulfillment_failed",
+            ]),
+          ),
+        )
+        .returning({ id: commerceStorefrontOrders.id });
+      if (!changed) throw new StorefrontFulfillmentError("stale_job");
       const kind =
         status === "complete"
           ? "shipped"
@@ -273,16 +451,188 @@ export const createStorefrontFulfillmentService = (options: {
         kind,
         orderId: job.order_id,
         ownerKey,
-        ...(result.tracking.length > 0
-          ? { payload: { tracking: result.tracking } }
-          : {}),
+        payload: {
+          ...(result.tracking.length ? { tracking: result.tracking } : {}),
+          ...(recovery
+            ? { source: "reconciliation", operatorId: recovery.operatorId }
+            : {}),
+        },
       });
     });
 
     return { jobId: job.id, result, status };
   };
 
+  type Target = { ownerKey: string; jobId: string };
+  type Decision = Target & {
+    operatorId: string;
+    expectedExternalOrderId: string;
+    expectedProviderOrderId: string;
+  };
+  type Outcome =
+    | "matched"
+    | "pending"
+    | "stalled"
+    | "retryable"
+    | "conflict"
+    | "unavailable"
+    | "recoverable"
+    | "recovered"
+    | "failed";
+  const owned = (ownerKey: string) =>
+    eq(commerceStorefrontOrders.owner_key, ownerKey);
+  const check = async (
+    input: Target,
+    decision?: Decision,
+  ): Promise<Outcome> => {
+    const [row] = await options.db
+      .select({ job: jobs, status: commerceStorefrontOrders.status })
+      .from(jobs)
+      .innerJoin(
+        commerceStorefrontOrders,
+        eq(jobs.order_id, commerceStorefrontOrders.id),
+      )
+      .where(and(owned(input.ownerKey), eq(jobs.id, input.jobId)))
+      .limit(1);
+    if (!row) return "conflict";
+    const { job, status } = row;
+    if (job.status === "processing")
+      return !job.lease_expires_at || job.lease_expires_at <= now()
+        ? "stalled"
+        : "pending";
+    if (!job.installation_id || !job.request) {
+      if (
+        job.provider_order_id ||
+        job.result ||
+        job.status === "submitted" ||
+        job.status === "complete" ||
+        status !== "paid"
+      )
+        return "conflict";
+      return ["quarantined", "failed"].includes(job.status)
+        ? "retryable"
+        : now().getTime() - job.updated_at.getTime() >= leaseMs
+          ? "stalled"
+          : "pending";
+    }
+    const external = job.request.externalOrderId;
+    if (
+      !external?.trim() ||
+      (decision && external !== decision.expectedExternalOrderId) ||
+      !(await unique(
+        options.db,
+        job.installation_id,
+        job.id,
+        external,
+        job.provider_order_id ?? undefined,
+      ))
+    )
+      return "conflict";
+    const start = now().getTime();
+    let installation: StorefrontFulfillmentInstallation,
+      result: FulfillmentOrder;
+    try {
+      installation = await enabledInstallation(
+        input.ownerKey,
+        job.installation_id,
+      );
+      const provider = await options.providerFor(installation);
+      if (provider.id !== installation.provider) return "conflict";
+      result = await read(provider, job);
+    } catch {
+      return "unavailable";
+    }
+    if (
+      !matches(job, result) ||
+      (decision &&
+        decision.expectedProviderOrderId !== result.providerOrderId) ||
+      now().getTime() - start > leaseMs
+    )
+      return "conflict";
+    if (job.status === "complete")
+      return status === "fulfilled" && result.status === "shipped"
+        ? "matched"
+        : "conflict";
+    if (
+      !["paid", "fulfillment_submitted", "fulfillment_failed"].includes(status)
+    )
+      return "conflict";
+    if (result.status === "failed" || result.status === "cancelled")
+      return "failed";
+    if (
+      job.status === "submitted" &&
+      job.result?.status === result.status &&
+      job.provider_order_id === result.providerOrderId &&
+      status === "fulfillment_submitted"
+    )
+      return "matched";
+    if (!["failed", "quarantined", "submitted", "retry"].includes(job.status))
+      return "conflict";
+    if (!decision) return "recoverable";
+    try {
+      await retainResult(job, result, input.ownerKey, installation, {
+        operatorId: decision.operatorId,
+      });
+      return "recovered";
+    } catch (error) {
+      if (error instanceof StorefrontFulfillmentError) return "conflict";
+      throw error;
+    }
+  };
   return {
+    inspect: (input: Target) => check(input),
+    async recover(input: Decision) {
+      if (
+        options.allowRecovery !== true ||
+        !input.operatorId?.trim() ||
+        input.operatorId.length > 160 ||
+        !input.expectedExternalOrderId?.trim() ||
+        !input.expectedProviderOrderId?.trim()
+      )
+        throw new StorefrontFulfillmentError("job_not_retryable");
+      return check(input, input);
+    },
+    async audit(input: { ownerKey: string; after?: string; limit?: number }) {
+      const limit = input.limit ?? 10;
+      if (!Number.isSafeInteger(limit) || limit < 1 || limit > 50)
+        throw Error("Audit 1 to 50 fulfillment jobs per page");
+      const observedAt = now().getTime();
+      const rows = await options.db
+        .select({ id: jobs.id })
+        .from(jobs)
+        .innerJoin(
+          commerceStorefrontOrders,
+          eq(jobs.order_id, commerceStorefrontOrders.id),
+        )
+        .where(
+          and(
+            owned(input.ownerKey),
+            input.after ? gt(jobs.id, input.after) : undefined,
+          ),
+        )
+        .orderBy(asc(jobs.id))
+        .limit(limit + 1);
+      const findings: Array<{ jobId: string; outcome: Outcome }> = [],
+        counts: Partial<Record<Outcome, number>> = {};
+      for (const { id: jobId } of rows.slice(0, limit)) {
+        const outcome = await check({ ownerKey: input.ownerKey, jobId });
+        counts[outcome] = (counts[outcome] ?? 0) + 1;
+        findings.push({ jobId, outcome });
+      }
+      const next = rows.length > limit ? rows[limit - 1]!.id : null;
+      return {
+        findings,
+        next,
+        evidence: {
+          package: "@absolutejs/commerce",
+          contract: 1,
+          kind: "fulfillment-reconciliation",
+          counts,
+          observedAt,
+          complete: !input.after && !next,
+        } as const,
+      };
+    },
     installationEnabled: async (ownerKey: string, installationId?: string) => {
       try {
         await enabledInstallation(ownerKey, installationId);
@@ -352,8 +702,20 @@ export const createStorefrontFulfillmentService = (options: {
           updated_at: now(),
           worker_id: null,
         })
-        .where(eq(commerceStorefrontFulfillmentJobs.id, jobId))
+        .where(
+          and(
+            eq(jobs.id, jobId),
+            inArray(jobs.status, [
+              "pending",
+              "retry",
+              "processing",
+              "submitted",
+              "failed",
+            ]),
+          ),
+        )
         .returning();
+      if (!updated) throw new StorefrontFulfillmentError("job_not_retryable");
 
       return updated as StorefrontFulfillmentJob;
     },
@@ -373,6 +735,9 @@ export const createStorefrontFulfillmentService = (options: {
         .where(
           and(
             eq(commerceStorefrontFulfillmentJobs.id, jobId),
+            isNull(jobs.provider_order_id),
+            isNull(jobs.result),
+            or(isNull(jobs.request), isNull(jobs.installation_id)),
             inArray(commerceStorefrontFulfillmentJobs.status, [
               "failed",
               "quarantined",
@@ -387,6 +752,13 @@ export const createStorefrontFulfillmentService = (options: {
     runCycle: async (workerId: string, limit = DEFAULT_CYCLE_LIMIT) => {
       if (!enabled)
         throw new StorefrontFulfillmentError("fulfillment_disabled");
+      if (
+        !workerId.trim() ||
+        !Number.isSafeInteger(limit) ||
+        limit < 1 ||
+        limit > 100
+      )
+        throw Error("Invalid fulfillment cycle");
       const results: Array<Awaited<ReturnType<typeof runOne>>> = [];
       for (let index = 0; index < limit; index += 1) {
         const result = await runOne(workerId);
@@ -473,18 +845,28 @@ export const createStorefrontFulfillmentService = (options: {
     try {
       installed = await enabledInstallation(
         order.owner_key,
-        job.installation_id ?? undefined,
+        job.installation_id ?? (await options.installationFor?.(order)),
       );
+      if (!["paid", "fulfillment_submitted"].includes(order.status))
+        throw new StorefrontFulfillmentError("order_invalid");
       const provider = await options.providerFor(installed);
-      if (claimed.previousStatus === "submitted" && job.provider_order_id) {
+      if (provider.id !== installed.provider)
+        throw new StorefrontFulfillmentError("provider_mismatch");
+      if (
+        claimed.previousStatus === "submitted" ||
+        job.provider_order_id ||
+        job.result ||
+        (job.request && job.installation_id)
+      ) {
         try {
           return await retainResult(
             job,
-            await provider.getOrder(job.provider_order_id),
+            await read(provider, job),
             order.owner_key,
+            installed,
           );
         } catch (error) {
-          await release(job.id, {
+          await release(job, {
             last_error: errorMessage(error),
             next_attempt_at: new Date(now().getTime() + reconcileMs),
             status: "submitted",
@@ -493,12 +875,16 @@ export const createStorefrontFulfillmentService = (options: {
           return { jobId: job.id, status: "submitted" };
         }
       }
+      if (order.status !== "paid")
+        throw new StorefrontFulfillmentError("order_invalid");
       const request =
         job.request ??
         (await options.prepare({ installation: installed, job, order }));
+      if (!request.externalOrderId?.trim())
+        throw new StorefrontFulfillmentError("order_invalid");
       const validation = await provider.validateOrder(request);
       if (!validation.valid) {
-        await release(job.id, {
+        await release(job, {
           last_error: validation.errors
             .map(({ message }) => message)
             .join("; "),
@@ -508,27 +894,69 @@ export const createStorefrontFulfillmentService = (options: {
 
         return { jobId: job.id, status: "failed" };
       }
-      await options.db
-        .update(commerceStorefrontFulfillmentJobs)
-        .set({ installation_id: installed.id, request, updated_at: now() })
-        .where(eq(commerceStorefrontFulfillmentJobs.id, job.id));
+      const [reserved] = await options.db.transaction(async (tx) => {
+        const account = commerceFulfillmentAccounts;
+        const [active] = await tx
+          .select()
+          .from(account)
+          .where(
+            and(
+              eq(account.id, installed.id),
+              eq(account.owner_key, order.owner_key),
+              eq(account.status, "enabled"),
+            ),
+          )
+          .limit(1)
+          .for("update");
+        if (
+          !active ||
+          active.updated_at.getTime() !== installed.updated_at.getTime() ||
+          active.provider !== installed.provider ||
+          active.secret_alias !== installed.secret_alias ||
+          !(await unique(tx, installed.id, job.id, request.externalOrderId))
+        )
+          throw new StorefrontFulfillmentError("provider_mismatch");
+        const [paid] = await tx
+          .select()
+          .from(commerceStorefrontOrders)
+          .where(
+            and(
+              eq(commerceStorefrontOrders.id, job.order_id),
+              eq(commerceStorefrontOrders.status, "paid"),
+            ),
+          )
+          .limit(1)
+          .for("share");
+        if (!paid) throw new StorefrontFulfillmentError("order_invalid");
+        return tx
+          .update(jobs)
+          .set({ installation_id: installed.id, request, updated_at: now() })
+          .where(held(job))
+          .returning();
+      });
+      if (!reserved) throw new StorefrontFulfillmentError("stale_job");
       try {
         return await retainResult(
-          job,
-          await provider.submitOrder(request),
+          reserved,
+          await provider.submitOrder(structuredClone(reserved.request!)),
           order.owner_key,
+          installed,
         );
       } catch (error) {
-        await release(job.id, {
+        await release(job, {
           last_error: errorMessage(error),
-          request,
           status: "quarantined",
         });
 
         return { jobId: job.id, status: "quarantined" };
       }
     } catch (error) {
-      await release(job.id, {
+      if (
+        error instanceof StorefrontFulfillmentError &&
+        error.code === "stale_job"
+      )
+        return { jobId: job.id, status: "stale" };
+      await release(job, {
         last_error: errorMessage(error),
         status: "failed",
       });

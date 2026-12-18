@@ -146,6 +146,8 @@ export interface FulfillmentProvider {
   ): FulfillmentValidation | Promise<FulfillmentValidation>;
   submitOrder(order: FulfillmentOrderRequest): Promise<FulfillmentOrder>;
   getOrder(providerOrderId: string): Promise<FulfillmentOrder>;
+  /** Read only. A missing or ambiguous response never authorizes submission. */
+  getOrderByExternalId?(externalOrderId: string): Promise<FulfillmentOrder>;
   cancelOrder?(providerOrderId: string): Promise<FulfillmentOrder>;
   parseWebhook?(request: Request): Promise<FulfillmentEvent>;
 }

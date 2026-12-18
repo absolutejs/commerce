@@ -5,6 +5,33 @@
 		{
 			"changes": [
 				{
+					"kind": "changed",
+					"summary": "Report stale worker leases and provider identity mismatches explicitly.",
+					"symbols": [
+						"StorefrontFulfillmentError"
+					]
+				},
+				{
+					"kind": "changed",
+					"summary": "Require provider readback for ambiguous fulfillment, protect leases and enable explicit operator recovery.",
+					"symbols": [
+						"createStorefrontFulfillmentService"
+					]
+				},
+				{
+					"kind": "changed",
+					"summary": "Support optional merchant order lookup when a supplier response was lost.",
+					"symbols": [
+						"FulfillmentProvider"
+					]
+				}
+			],
+			"date": "2026-12-18",
+			"version": "0.40.1-beta.69"
+		},
+		{
+			"changes": [
+				{
 					"kind": "added",
 					"summary": "Audit checkout settlement and explicitly recover a missing order under a transaction lock.",
 					"symbols": [
