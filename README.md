@@ -69,8 +69,49 @@ Provider installations are tenant fenced, reference host-owned secret aliases,
 and are disabled unless both the host feature gate and installation state allow
 payments. Checkout intent identity is persisted before provider work. Signed
 webhooks are verified before persistence, deduplicated by provider event id,
-and transactionally create one paid order and one pending fulfillment job after
-checking the tenant, installation, session, amount, and currency.
+and transactionally record payment after checking the tenant, installation,
+session, amount, and currency. Only allocated orders enter fulfillment.
+
+### Migrating counted stock in beta.70
+
+Before switching workers, stop new checkouts and reconcile or expire outstanding
+sessions for counted products. Earlier intents have no stock snapshot. Apply
+the new `commerceInventoryReservations` table and both indexes from
+`commerceDrizzleSchema` through your normal Drizzle migration. Upgrade checkout,
+webhook, order and recovery workers together. Reload published storefronts when
+changing inventory policies.
+
+For `deny` variants, use `createStorefrontPaymentService().checkout` with a
+server-loaded catalog whose owner matches the installation. The standalone
+`createStorefrontCheckout` helper rejects these lines with
+`inventory_reservation_required`. External and continue policies retain their
+existing behavior. Keep one stable variant ID per shared stock pool. Its
+`inventory_quantity` is on-hand stock. Use current counts for recounts and
+keep supplier refreshes away from locally managed quantities.
+
+Checkout combines demand across listings, locks variants in ID order and
+reserves before calling the provider. The default `inventoryHoldMs` is 30
+minutes (1 to 86,400,000 ms). Match it to your payment window and synchronize
+worker clocks. Retry an ambiguous creation with the same key. A timeout keeps
+the hold until expiry. Verified failure releases it immediately. Expired holds
+stop counting without a scheduled task and are pruned on the next successful
+reservation for that SKU. On `inventory_hold_expired`, reconcile the old
+session before starting a new checkout.
+
+Payment rechecks all lines together, including after expiry. If stock is
+short, the intent remains paid, the order enters `inventory_review` and no
+fulfillment job exists. Treat `payment_confirmed` as a receipt only. Inspect
+the order and provider record, then restock and call the authorized payment
+reconciliation service's `recover` with the owner, installation, checkout
+intent, operator, expected provider reference and `expectedInventoryOrderId`.
+Only a fresh verified payment and sufficient stock permit the audited release.
+Alternatively request cancellation and run the refund worker. A refund does
+not automatically restock physical goods.
+
+Run `bun test src/drizzle/settlement.test.ts` for the embedded tests. To also
+exercise eight connections, point `COMMERCE_TEST_PG_SOCKET` at a disposable
+PostgreSQL socket file with a fixture user permitted to create schemas in
+the postgres database. The test creates and removes its own random schema.
 
 Verified webhook ingress is retained separately from its applied payment event.
 The receipt stores the normalized provider event, never the raw signed body or

@@ -5,6 +5,50 @@
 		{
 			"changes": [
 				{
+					"kind": "added",
+					"summary": "Add indexed, expiring checkout holds. Apply the Drizzle schema migration before upgrading workers.",
+					"symbols": [
+						"commerceInventoryReservations"
+					]
+				},
+				{
+					"kind": "changed",
+					"summary": "Aggregate counted stock and require durable checkout for deny variants.",
+					"symbols": [
+						"StorefrontCartQuote",
+						"StorefrontCartErrorCode",
+						"createStorefrontCheckout",
+						"resolveStorefrontCart"
+					]
+				},
+				{
+					"kind": "changed",
+					"summary": "Include counted variant demand in checkout quotes returned with aftercare records.",
+					"symbols": [
+						"createStorefrontAftercareEvidenceService",
+						"createStorefrontAftercareService"
+					]
+				},
+				{
+					"kind": "changed",
+					"summary": "Reserve counted stock before payment and require reviewed release or refund when a paid order cannot be filled.",
+					"symbols": [
+						"commerceDrizzleSchema",
+						"createStorefrontPaymentService",
+						"StorefrontPaymentService",
+						"StorefrontPaymentError",
+						"createStorefrontPaymentReconciliation",
+						"StorefrontOrderEventKind",
+						"createStorefrontOrderService"
+					]
+				}
+			],
+			"date": "2026-12-18",
+			"version": "0.40.1-beta.70"
+		},
+		{
+			"changes": [
+				{
 					"kind": "changed",
 					"summary": "Report stale worker leases and provider identity mismatches explicitly.",
 					"symbols": [

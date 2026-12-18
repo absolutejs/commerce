@@ -469,6 +469,29 @@ export const commerceCheckoutIntents = pgTable(
   ],
 );
 
+// Holds reduce sellable units, never on-hand units. Expired rows are inert.
+export const commerceInventoryReservations = pgTable(
+  "commerce_inventory_reservations",
+  {
+    intent_id: uuid()
+      .notNull()
+      .references(() => commerceCheckoutIntents.id, { onDelete: "cascade" }),
+    variant_id: varchar({ length: 200 }).notNull(),
+    quantity: integer().notNull(),
+    expires_at: timestamp({ withTimezone: true }).notNull(),
+  },
+  (table) => [
+    uniqueIndex("commerce_inventory_reservations_intent_variant_idx").on(
+      table.intent_id,
+      table.variant_id,
+    ),
+    index("commerce_inventory_reservations_variant_expiry_idx").on(
+      table.variant_id,
+      table.expires_at,
+    ),
+  ],
+);
+
 export const commercePaymentEvents = pgTable(
   "commerce_payment_events",
   {
@@ -1461,6 +1484,7 @@ export const commerceDrizzleSchema = {
   catalogTaxa: commerceCatalogTaxa,
   catalogs: commerceCatalogs,
   checkoutIntents: commerceCheckoutIntents,
+  inventoryReservations: commerceInventoryReservations,
   companies: commerceCompanies,
   designs: commerceDesigns,
   discounts: commerceDiscounts,

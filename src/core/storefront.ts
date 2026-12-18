@@ -1,3 +1,4 @@
+import { checkoutQuote } from "./checkoutQuote";
 import type {
   Catalog,
   CatalogCollection,
@@ -46,6 +47,8 @@ export type ResolvedStorefrontCartLine = {
 };
 
 export type StorefrontCartQuote = {
+  /** Server-resolved demand for locally counted variants. */
+  inventory?: { variantId: string; quantity: number }[];
   catalogId: string;
   currency: string;
   lines: ResolvedStorefrontCartLine[];
@@ -57,6 +60,7 @@ export type StorefrontCartErrorCode =
   | "cart_empty"
   | "cart_too_large"
   | "customization_invalid"
+  | "inventory_reservation_required"
   | "listing_unavailable"
   | "price_unavailable"
   | "quantity_invalid"
@@ -194,6 +198,7 @@ export const resolveStorefrontCart = (
   if (input.length > MAX_CART_LINES)
     throw new StorefrontCartError("cart_too_large");
 
+  const demand = new Map<string, number>();
   const lines = input.map((requested): ResolvedStorefrontCartLine => {
     if (
       !Number.isSafeInteger(requested.quantity) ||
@@ -209,6 +214,15 @@ export const resolveStorefrontCart = (
     const variant = entry.variants.find(({ id }) => id === requested.variantId);
     if (!variant || !variantIsAvailable(variant))
       throw new StorefrontCartError("variant_unavailable");
+    if (variant.inventoryPolicy === "deny") {
+      const total = (demand.get(variant.id) ?? 0) + requested.quantity;
+      if (
+        !Number.isSafeInteger(variant.inventoryQuantity) ||
+        total > (variant.inventoryQuantity ?? 0)
+      )
+        throw new StorefrontCartError("variant_unavailable");
+      demand.set(variant.id, total);
+    }
     const unitAmountCents = listingPriceCents(entry.listing, variant);
     if (
       unitAmountCents == null ||
@@ -242,6 +256,14 @@ export const resolveStorefrontCart = (
     throw new StorefrontCartError("price_unavailable");
 
   return {
+    ...(demand.size
+      ? {
+          inventory: Array.from(demand, ([variantId, quantity]) => ({
+            variantId,
+            quantity,
+          })),
+        }
+      : {}),
     catalogId: storefront.catalog.id,
     currency: storefront.catalog.currency,
     lines,
@@ -260,25 +282,7 @@ export const createStorefrontCheckout = async (options: {
   successUrl: string;
 }): Promise<{ checkout: CheckoutResult; quote: StorefrontCartQuote }> => {
   const quote = resolveStorefrontCart(options.storefront, options.input);
-  const checkout = await options.payment.createCheckout({
-    cancelUrl: options.cancelUrl,
-    currency: quote.currency,
-    idempotencyKey: options.idempotencyKey,
-    lineItems: quote.lines.map((line) => ({
-      amountCents: line.unitAmountCents,
-      description: line.description,
-      name: line.name,
-      quantity: line.quantity,
-    })),
-    metadata: {
-      ...options.metadata,
-      catalogId: quote.catalogId,
-      storefrontSlug: quote.storefrontSlug,
-    },
-    shipping: { countries: ["US"], mode: "collect" },
-    successUrl: options.successUrl,
-    uiMode: "hosted",
-  });
-
-  return { checkout, quote };
+  if (quote.inventory?.length)
+    throw new StorefrontCartError("inventory_reservation_required");
+  return checkoutQuote(quote, options);
 };

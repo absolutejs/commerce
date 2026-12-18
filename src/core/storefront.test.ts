@@ -90,6 +90,48 @@ const line = {
 };
 
 describe("storefront cart", () => {
+  it("counts split lines against the same deny variant", () => {
+    const shop = storefront();
+    const variant = shop.listings[0]!.variants[0]!;
+    variant.inventoryPolicy = "deny";
+    variant.inventoryQuantity = 3;
+    expect(() => resolveStorefrontCart(shop, [line, line])).toThrow(
+      "variant_unavailable",
+    );
+    expect(() =>
+      resolveStorefrontCart(shop, [{ ...line, quantity: 4 }]),
+    ).toThrow("variant_unavailable");
+    for (const policy of ["external", "continue"] as const) {
+      variant.inventoryPolicy = policy;
+      expect(resolveStorefrontCart(shop, [line, line]).lines).toHaveLength(2);
+    }
+  });
+
+  it("requires durable checkout before sending locally counted orders", async () => {
+    const shop = storefront();
+    Object.assign(shop.listings[0]!.variants[0]!, {
+      inventoryPolicy: "deny",
+      inventoryQuantity: 4,
+    });
+    expect(resolveStorefrontCart(shop, [line, line]).inventory).toEqual([
+      { variantId: "variant-a", quantity: 4 },
+    ]);
+    await expect(
+      createStorefrontCheckout({
+        storefront: shop,
+        input: [line],
+        payment: {
+          async createCheckout() {
+            throw Error("unexpected payment");
+          },
+        },
+        successUrl: "ok",
+        cancelUrl: "cancel",
+        idempotencyKey: "test",
+      }),
+    ).rejects.toThrow("inventory_reservation_required");
+  });
+
   it("reprices untrusted cart identity from the published storefront", () => {
     const quote = resolveStorefrontCart(storefront(), [line]);
     expect(quote.subtotalCents).toBe(4_800);

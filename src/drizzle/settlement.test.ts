@@ -1,3 +1,4 @@
+import { eq } from "drizzle-orm";
 import { expect, test } from "bun:test";
 import { PGlite } from "@electric-sql/pglite";
 import { drizzle } from "drizzle-orm/pglite";
@@ -9,8 +10,10 @@ import {
   createStorefrontPaymentService,
 } from "./storefrontPayments";
 
-async function setup(pg: PGlite) {
-  const db = drizzle({ client: pg });
+async function setup(
+  pg: { exec: (query: string) => Promise<unknown> },
+  db: import("./queries").CommerceDb,
+) {
   const dialect = new PgDialect();
   const {
     commerceCheckoutIntents: intents,
@@ -26,6 +29,9 @@ async function setup(pg: PGlite) {
     orders,
     installs,
     events,
+    schema.commerceStorefrontOrderActions,
+    schema.commerceProductVariants,
+    schema.commerceInventoryReservations,
     schema.commerceFulfillmentAccounts,
     schema.commercePaymentEvents,
     schema.commercePaymentWebhookConnections,
@@ -101,7 +107,7 @@ async function fixture(
 ) {
   const pg = new PGlite();
   try {
-    await run(await setup(pg));
+    await run(await setup(pg, drizzle({ client: pg })));
   } finally {
     await pg.close();
   }
@@ -678,3 +684,308 @@ test(
     }),
   30000,
 );
+
+test(
+  "deny checkout serializes the last unit, expiry, late settlement and reviewed restock",
+  () => fixture(inventoryScenario),
+  30000,
+);
+
+// Optional integration run against a disposable PostgreSQL Unix socket.
+if (process.env.COMMERCE_TEST_PG_SOCKET)
+  test("inventory across eight PostgreSQL connections", async () => {
+    const { SQL } = await import("bun");
+    const { drizzle: pgDrizzle } = await import("drizzle-orm/bun-sql");
+    const name = "stock_" + crypto.randomUUID().replaceAll("-", "");
+    const options = {
+      adapter: "postgres",
+      path: process.env.COMMERCE_TEST_PG_SOCKET,
+      username: "fixture",
+      database: "postgres",
+    };
+    const admin = new SQL({ ...options, max: 1 });
+    const client = new SQL({
+      ...options,
+      max: 8,
+      connection: { search_path: name },
+    });
+    try {
+      await admin.unsafe("create schema " + name);
+      try {
+        const pids = await Promise.all(
+          Array.from({ length: 8 }, () =>
+            client.unsafe("select pg_backend_pid() as pid, pg_sleep(0.1)"),
+          ),
+        );
+        expect(new Set(pids.map((rows) => rows[0].pid)).size).toBe(8);
+        await inventoryScenario(
+          await setup(
+            { exec: (sql) => client.unsafe(sql) },
+            pgDrizzle({ client }),
+          ),
+        );
+      } finally {
+        await admin.unsafe("drop schema " + name + " cascade");
+      }
+    } finally {
+      await client.close();
+      await admin.close();
+    }
+  }, 30000);
+
+async function inventoryScenario({
+  db,
+  ownerKey,
+  installationId,
+  jobs,
+  orders,
+  events,
+}: Awaited<ReturnType<typeof setup>>) {
+  const variants = schema.commerceProductVariants,
+    holds = schema.commerceInventoryReservations;
+  await db.insert(variants).values(
+    ["a", "b"].map((id) => ({
+      id,
+      sku: id,
+      product_id: "tee",
+      inventory_policy: "deny",
+      inventory_quantity: 1,
+      options: {},
+    })),
+  );
+  let clock = Date.now(),
+    calls = 0,
+    offline = false;
+  const base = {
+    db,
+    now: () => new Date(clock),
+    enabled: true,
+    credentialAvailable: async () => true,
+    paymentFor: async () => ({
+      createCheckout: async ({ idempotencyKey }: any) => {
+        calls++;
+        if (offline) throw Error("timeout");
+        return { id: "session-" + idempotencyKey };
+      },
+      verifyWebhook: async (payload: string) => JSON.parse(payload),
+    }),
+  };
+  const service = createStorefrontPaymentService({
+    ...base,
+    inventoryHoldMs: 60000,
+  });
+  const catalog = {
+    id: crypto.randomUUID(),
+    ownerKey,
+    status: "active",
+    currency: "USD",
+    slug: "shop",
+  };
+  const storefront = {
+    catalog,
+    listings: [
+      {
+        listing: {
+          id: "listing",
+          status: "active",
+          basePriceCents: 500,
+          customization: {},
+          customizationMode: "none",
+        },
+        product: { title: "tee" },
+        variants: ["a", "b"].map((id) => ({
+          id,
+          inventoryPolicy: "deny",
+          available: true,
+          inventoryQuantity: 10,
+        })),
+      },
+    ],
+  };
+  const checkout = (idempotencyKey: string, ids = ["a"]) =>
+    service.checkout({
+      ownerKey,
+      installationId,
+      idempotencyKey,
+      orderAccessToken: "token",
+      lines: ids.map((variantId) => ({
+        listingId: "listing",
+        variantId,
+        quantity: 1,
+      })),
+      storefront,
+      successUrl: "ok",
+      cancelUrl: "cancel",
+    });
+  const pay = (
+    checkoutIntentId: string,
+    success = true,
+    amountTotalCents = 500,
+  ) =>
+    service.processWebhook({
+      ownerKey,
+      installationId,
+      signature: "fixture",
+      payload: JSON.stringify({
+        id: crypto.randomUUID(),
+        type: success
+          ? "checkout.session.completed"
+          : "checkout.session.expired",
+        isComplete: success,
+        isFailed: !success,
+        session: {
+          id: "session-" + checkoutIntentId,
+          paymentStatus: success ? "paid" : "unpaid",
+          paymentReferenceId: "pi-" + checkoutIntentId,
+          metadata: { ownerKey, checkoutIntentId },
+          amountTotalCents,
+          currency: "USD",
+        },
+      }),
+    });
+  const stock = async () =>
+    (await db.select().from(variants).orderBy(variants.id)).map(
+      (row) => row.inventory_quantity,
+    );
+  const count = async () => (await db.select().from(holds)).length;
+  expect(() =>
+    createStorefrontPaymentService({ ...base, inventoryHoldMs: 0 }),
+  ).toThrow();
+  const race = await Promise.allSettled(
+    Array.from({ length: 8 }, (_, i) => checkout("cart" + i)),
+  );
+  expect(race.filter((item) => item.status === "fulfilled")).toHaveLength(1);
+  for (const item of race)
+    if (item.status === "rejected")
+      expect(item.reason.code).toBe("variant_unavailable");
+  const idx = race.findIndex((item) => item.status === "fulfilled");
+  expect(calls).toBe(1);
+  const first = (await checkout("cart" + idx)).checkoutIntentId;
+  expect(calls).toBe(1);
+  expect(await count()).toBe(1);
+  await expect(checkout("both", ["b", "a"])).rejects.toThrow(
+    "variant_unavailable",
+  );
+  expect(await count()).toBe(1);
+  expect(await stock()).toEqual([1, 1]);
+  clock += 60000;
+  await expect(checkout("cart" + idx)).rejects.toThrow(
+    "inventory_hold_expired",
+  );
+  const second = (await checkout("second")).checkoutIntentId;
+  await pay(first);
+  await pay(first);
+  const [order] = await db.select().from(orders);
+  expect(order.status).toBe("inventory_review");
+  expect(await db.select().from(jobs)).toHaveLength(0);
+  expect(await stock()).toEqual([1, 1]);
+  const action = {
+    ownerKey,
+    installationId,
+    checkoutIntentId: first,
+    expectedReference: "session-" + first,
+    operatorId: "operator",
+  };
+  let state = "paid";
+  const review = createStorefrontPaymentReconciliation({
+    ...base,
+    allowRecovery: true,
+    readerFor: async () => ({
+      readSettlement: async () => ({
+        provider: "stripe",
+        state,
+        live: true,
+        ownerKey,
+        reference: action.expectedReference,
+        paymentId: "pi-" + first,
+        merchantOrderId: first,
+        currency: "USD",
+        amountCents: 500,
+      }),
+    }),
+  });
+  const release = { ...action, expectedInventoryOrderId: order.id };
+  expect(await review.inspect(action)).toBe("inventory_review");
+  expect(
+    await review.recover({ ...release, expectedInventoryOrderId: "wrong" }),
+  ).toBe("conflict");
+  expect(await review.recover(release)).toBe("inventory_review");
+  await Promise.all([pay(second), pay(second)]);
+  await pay(second, false);
+  expect(await stock()).toEqual([0, 1]);
+  expect(await count()).toBe(0);
+  await db
+    .update(variants)
+    .set({ inventory_quantity: 1 })
+    .where(eq(variants.id, "a"));
+  state = "reversed";
+  expect(await review.recover(release)).toBe("reversed");
+  state = "paid";
+  expect(await review.recover(action)).toBe("inventory_review");
+  expect(
+    (
+      await Promise.all([review.recover(release), review.recover(release)])
+    ).sort(),
+  ).toEqual(["matched", "recovered"]);
+  expect(await stock()).toEqual([0, 1]);
+  expect(await db.select().from(jobs)).toHaveLength(2);
+  const audit = await db
+    .select()
+    .from(events)
+    .where(eq(events.kind, "inventory_released_for_fulfillment"));
+  expect(audit).toHaveLength(1);
+  expect(audit[0].payload.operatorId).toBe("operator");
+  offline = true;
+  await expect(checkout("timeout", ["b"])).rejects.toThrow("timeout");
+  offline = false;
+  await expect(checkout("other", ["b"])).rejects.toThrow("variant_unavailable");
+  const retry = await checkout("timeout", ["b"]);
+  await pay(retry.checkoutIntentId, false);
+  expect(await count()).toBe(0);
+  const next = await checkout("other", ["b"]);
+  await pay(next.checkoutIntentId);
+  expect(await stock()).toEqual([0, 0]);
+  await pay(retry.checkoutIntentId);
+  const [held] = await db
+    .select()
+    .from(orders)
+    .where(eq(orders.intent_id, retry.checkoutIntentId));
+  expect(held.status).toBe("inventory_review");
+  let refunds = 0;
+  const actions = schema.createStorefrontOrderService({
+    db,
+    actionsEnabled: true,
+    refundPayment: async () => {
+      refunds++;
+      return { status: "succeeded" };
+    },
+    cancelFulfillment: async () => {
+      throw Error("unexpected supplier cancellation");
+    },
+  });
+  await actions.requestCancellation({
+    ownerKey,
+    orderId: held.id,
+    idempotencyKey: "refund",
+    reason: "out of stock",
+    requestedBy: "ops",
+  });
+  await actions.runActionCycle("worker");
+  expect(refunds).toBe(1);
+  expect(
+    (await db.select().from(orders).where(eq(orders.id, held.id)))[0].status,
+  ).toBe("cancelled_refunded");
+  expect(await stock()).toEqual([0, 0]);
+
+  // A recount can invalidate one line after reservation. Never partially debit.
+  await db.update(variants).set({ inventory_quantity: 1 });
+  const mixed = await checkout("mixed", ["a", "b"]);
+  await db
+    .update(variants)
+    .set({ inventory_quantity: 0 })
+    .where(eq(variants.id, "b"));
+  await pay(mixed.checkoutIntentId, true, 1000);
+  expect(await count()).toBe(0);
+  expect(await stock()).toEqual([1, 0]);
+  expect(await db.select().from(jobs)).toHaveLength(3);
+}

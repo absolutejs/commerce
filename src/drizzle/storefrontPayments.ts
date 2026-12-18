@@ -1,3 +1,10 @@
+import { checkoutQuote } from "../core/checkoutQuote";
+import {
+  activeHold,
+  reserveInventory,
+  releaseInventory,
+  settleInventory,
+} from "./storefrontInventory";
 import { createHash } from "node:crypto";
 import type {
   CheckoutSession,
@@ -11,10 +18,7 @@ import type {
   PublishedStorefront,
   StorefrontCartLineInput,
 } from "../core/storefront";
-import {
-  createStorefrontCheckout,
-  resolveStorefrontCart,
-} from "../core/storefront";
+import { resolveStorefrontCart } from "../core/storefront";
 import {
   and,
   asc,
@@ -119,6 +123,7 @@ export class StorefrontPaymentError extends Error {
     readonly code:
       | "checkout_identity_conflict"
       | "checkout_not_found"
+      | "inventory_hold_expired"
       | "checkout_provider_mismatch"
       | "credential_unavailable"
       | "installation_disabled"
@@ -158,6 +163,21 @@ const stableJson = (value: unknown): string => {
 export const storefrontCheckoutRequestDigest = (value: unknown) =>
   createHash("sha256").update(stableJson(value)).digest("hex");
 
+async function queuePaidOrder(
+  tx: CommerceDb,
+  intent: Intent,
+  order: typeof commerceStorefrontOrders.$inferSelect,
+) {
+  await tx.insert(commerceStorefrontFulfillmentJobs).values({
+    order_id: order.id,
+    payload: {
+      cart: intent.cart,
+      customerEmail: order.customer_email,
+      quote: intent.quote,
+      shipping: order.shipping,
+    },
+  });
+}
 const recordPaidOrder = async (
   transaction: CommerceDb,
   intent: typeof commerceCheckoutIntents.$inferSelect,
@@ -169,8 +189,10 @@ const recordPaidOrder = async (
     | "customerEmail"
     | "shippingAddress"
   >,
+  now: () => Date,
   recovery?: { source: "reconciliation"; operatorId: string; provider: string },
 ) => {
+  const allocated = await settleInventory(transaction, intent, now);
   const [order] = await transaction
     .insert(commerceStorefrontOrders)
     .values({
@@ -187,29 +209,19 @@ const recordPaidOrder = async (
       provider_session_id: session.id,
       provider_payment_id: session.paymentReferenceId ?? null,
       shipping: session.shippingAddress,
-      status: "paid",
+      status: allocated ? "paid" : "inventory_review",
     })
     .onConflictDoNothing()
     .returning();
   if (!order) throw new StorefrontPaymentError("checkout_identity_conflict");
-  await transaction
-    .insert(commerceStorefrontFulfillmentJobs)
-    .values({
-      order_id: order.id,
-      payload: {
-        cart: intent.cart,
-        customerEmail: session.customerEmail,
-        quote: intent.quote,
-        shipping: session.shippingAddress,
-      },
-    })
-    .onConflictDoNothing();
+  if (allocated) await queuePaidOrder(transaction, intent, order);
   await emitStorefrontOrderEvent(transaction, {
     kind: "payment_confirmed",
     orderId: order.id,
     ownerKey: order.owner_key,
-    payload: recovery,
+    payload: allocated ? recovery : { ...recovery, inventoryReview: true },
   });
+  return allocated;
 };
 export const createStorefrontPaymentService = (options: {
   credentialAvailable: (ownerKey: string, alias: string) => Promise<boolean>;
@@ -217,6 +229,7 @@ export const createStorefrontPaymentService = (options: {
   enabled?: boolean;
   paymentFor: (installation: PaymentInstallation) => Promise<PaymentProvider>;
   now?: () => Date;
+  inventoryHoldMs?: number;
   storeWebhookSigningSecret?: (
     ownerKey: string,
     alias: string,
@@ -234,6 +247,9 @@ export const createStorefrontPaymentService = (options: {
   webhookReconciliationIntervalMs?: number;
   webhookReconciliationLeaseMs?: number;
 }) => {
+  const holdMs = options.inventoryHoldMs ?? 30 * 60_000;
+  if (!Number.isSafeInteger(holdMs) || holdMs < 1 || holdMs > 86_400_000)
+    throw Error("Inventory hold must be 1 to 86400000 milliseconds");
   const now = options.now ?? (() => new Date());
   const enabled = options.enabled ?? false;
   const webhookInspectionEnabled = options.webhookInspectionEnabled ?? false;
@@ -392,8 +408,8 @@ export const createStorefrontPaymentService = (options: {
         .update(commerceCheckoutIntents)
         .set({ status, updated_at: new Date() })
         .where(eq(commerceCheckoutIntents.id, intent.id));
-      if (!complete) return { duplicate: false, status };
-      await recordPaidOrder(transaction, intent, event.session);
+      if (!complete) await releaseInventory(transaction, intent);
+      else await recordPaidOrder(transaction, intent, event.session, now);
       return { duplicate: false, status };
     });
   };
@@ -1018,33 +1034,33 @@ export const createStorefrontPaymentService = (options: {
       const accessTokenHash = storefrontOrderAccessTokenHash(
         input.orderAccessToken,
       );
-      const [existing] = await options.db
-        .select()
-        .from(commerceCheckoutIntents)
-        .where(
-          and(
-            eq(commerceCheckoutIntents.owner_key, input.ownerKey),
-            eq(commerceCheckoutIntents.idempotency_key, input.idempotencyKey),
-          ),
-        )
-        .limit(1);
-      if (existing) {
-        if (existing.request_digest !== requestDigest)
-          throw new StorefrontPaymentError("checkout_identity_conflict");
-        if (existing.access_token_hash !== accessTokenHash)
-          throw new StorefrontPaymentError("checkout_identity_conflict");
-        if (existing.checkout_result)
-          return {
-            checkout: existing.checkout_result,
-            checkoutIntentId: existing.id,
-            quote: existing.quote,
-          };
-      }
-      const quote =
-        existing?.quote ?? resolveStorefrontCart(input.storefront, input.lines);
-      const [created] = existing
-        ? []
-        : await options.db
+      const intent = await options.db.transaction(async (tx) => {
+        const lookup = async () =>
+          (
+            await tx
+              .select()
+              .from(commerceCheckoutIntents)
+              .where(
+                and(
+                  eq(commerceCheckoutIntents.owner_key, input.ownerKey),
+                  eq(
+                    commerceCheckoutIntents.idempotency_key,
+                    input.idempotencyKey,
+                  ),
+                ),
+              )
+              .limit(1)
+              .for("update")
+          )[0];
+        let current = await lookup();
+        if (!current) {
+          const quote = resolveStorefrontCart(input.storefront, input.lines);
+          if (
+            quote.inventory?.length &&
+            input.storefront.catalog.ownerKey !== input.ownerKey
+          )
+            throw new StorefrontPaymentError("checkout_identity_conflict");
+          const [created] = await tx
             .insert(commerceCheckoutIntents)
             .values({
               access_token_hash: accessTokenHash,
@@ -1058,28 +1074,26 @@ export const createStorefrontPaymentService = (options: {
             })
             .onConflictDoNothing()
             .returning();
-      const [raced] =
-        existing || created
-          ? []
-          : await options.db
-              .select()
-              .from(commerceCheckoutIntents)
-              .where(
-                and(
-                  eq(commerceCheckoutIntents.owner_key, input.ownerKey),
-                  eq(
-                    commerceCheckoutIntents.idempotency_key,
-                    input.idempotencyKey,
-                  ),
-                ),
-              )
-              .limit(1);
-      const intent = existing ?? created ?? raced;
-      if (!intent) throw new StorefrontPaymentError("checkout_not_found");
-      if (intent.request_digest !== requestDigest)
-        throw new StorefrontPaymentError("checkout_identity_conflict");
-      if (intent.access_token_hash !== accessTokenHash)
-        throw new StorefrontPaymentError("checkout_identity_conflict");
+          if (created) {
+            await reserveInventory(tx, created, now, holdMs);
+            return created;
+          }
+          current = await lookup();
+        }
+        if (!current) throw new StorefrontPaymentError("checkout_not_found");
+        if (
+          current.installation_id !== installed.id ||
+          current.request_digest !== requestDigest ||
+          current.access_token_hash !== accessTokenHash
+        )
+          throw new StorefrontPaymentError("checkout_identity_conflict");
+        if (
+          current.status !== "paid" &&
+          !(await activeHold(tx, current, now()))
+        )
+          throw new StorefrontPaymentError("inventory_hold_expired");
+        return current;
+      });
       if (intent.checkout_result)
         return {
           checkout: intent.checkout_result,
@@ -1087,16 +1101,14 @@ export const createStorefrontPaymentService = (options: {
           quote: intent.quote,
         };
       try {
-        const result = await createStorefrontCheckout({
+        const result = await checkoutQuote(intent.quote, {
           cancelUrl: input.cancelUrl,
           idempotencyKey: intent.id,
-          input: input.lines,
           metadata: {
             checkoutIntentId: intent.id,
             ownerKey: input.ownerKey,
           },
           payment: await options.paymentFor(installed),
-          storefront: input.storefront,
           successUrl: input.successUrl,
         });
         await options.db
@@ -1115,6 +1127,8 @@ export const createStorefrontPaymentService = (options: {
             ),
           );
 
+        if (!(await activeHold(options.db, intent, now())))
+          throw new StorefrontPaymentError("inventory_hold_expired");
         return { ...result, checkoutIntentId: intent.id };
       } catch (error) {
         await options.db
@@ -1649,7 +1663,11 @@ export type CheckoutSettlementReader = {
 type Scope = { ownerKey: string; installationId: string };
 type Target = Scope & { checkoutIntentId: string };
 type Intent = typeof commerceCheckoutIntents.$inferSelect;
-type Recovery = { operatorId: string; expectedReference: string };
+type Recovery = {
+  expectedInventoryOrderId?: string;
+  operatorId: string;
+  expectedReference: string;
+};
 type Finding =
   | "matched"
   | "pending"
@@ -1659,6 +1677,7 @@ type Finding =
   | "reversed"
   | "missing_order"
   | "missing_job"
+  | "inventory_review"
   | "duplicate_risk"
   | "conflict"
   | "unavailable"
@@ -1675,6 +1694,7 @@ export const createStorefrontPaymentReconciliation = (options: {
     input: Target & { transactionId: string },
   ) => Promise<string>;
   stalledAfterMs?: number;
+  now?: () => Date;
   allowRecovery?: boolean;
 }) => {
   const stale = options.stalledAfterMs ?? 30 * 60_000;
@@ -1791,7 +1811,7 @@ export const createStorefrontPaymentReconciliation = (options: {
         observation.currency?.toUpperCase() !== currency
       )
         return "conflict";
-      const orders = await tx
+      const orderQuery = tx
         .select()
         .from(commerceStorefrontOrders)
         .where(
@@ -1804,7 +1824,13 @@ export const createStorefrontPaymentReconciliation = (options: {
           ),
         )
         .limit(2);
+      const orders = await (action ? orderQuery.for("update") : orderQuery);
       const [order] = orders;
+      if (
+        action?.expectedInventoryOrderId !== undefined &&
+        order?.id !== action.expectedInventoryOrderId
+      )
+        return "conflict";
       if (
         orders.length > 1 ||
         (order &&
@@ -1845,6 +1871,30 @@ export const createStorefrontPaymentReconciliation = (options: {
           .from(commerceStorefrontFulfillmentJobs)
           .where(eq(commerceStorefrontFulfillmentJobs.order_id, order.id))
           .limit(2);
+        if (order.status === "inventory_review") {
+          if (jobs.length || !intent.quote.inventory?.length) return "conflict";
+          if (!action?.expectedInventoryOrderId) return "inventory_review";
+          if (
+            !(await settleInventory(
+              tx,
+              intent,
+              options.now ?? (() => new Date()),
+            ))
+          )
+            return "inventory_review";
+          await tx
+            .update(commerceStorefrontOrders)
+            .set({ status: "paid", updated_at: new Date() })
+            .where(eq(commerceStorefrontOrders.id, order.id));
+          await queuePaidOrder(tx, intent, order);
+          await emitStorefrontOrderEvent(tx, {
+            kind: "inventory_released_for_fulfillment",
+            orderId: order.id,
+            ownerKey: order.owner_key,
+            payload: { operatorId: action.operatorId, provider },
+          });
+          return "recovered";
+        }
         if (!jobs.length) return "missing_job";
         if (
           jobs.length > 1 ||
@@ -1879,7 +1929,7 @@ export const createStorefrontPaymentReconciliation = (options: {
         .update(commerceCheckoutIntents)
         .set({ status: "paid", updated_at: new Date() })
         .where(eq(commerceCheckoutIntents.id, intent.id));
-      await recordPaidOrder(
+      const allocated = await recordPaidOrder(
         tx,
         intent,
         {
@@ -1889,9 +1939,10 @@ export const createStorefrontPaymentReconciliation = (options: {
           customerEmail: observation.customerEmail ?? null,
           shippingAddress: observation.shippingAddress ?? null,
         },
+        options.now ?? (() => new Date()),
         { source: "reconciliation", operatorId: action.operatorId, provider },
       );
-      return "recovered";
+      return allocated ? "recovered" : "inventory_review";
     });
   };
   return {
@@ -1909,6 +1960,7 @@ export const createStorefrontPaymentReconciliation = (options: {
       return evaluate(input, {
         operatorId: input.operatorId,
         expectedReference: input.expectedReference,
+        expectedInventoryOrderId: input.expectedInventoryOrderId,
       });
     },
     async audit(input: Scope & { after?: string; limit?: number }) {

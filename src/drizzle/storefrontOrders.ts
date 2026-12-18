@@ -22,6 +22,7 @@ export type StorefrontOrderEventKind =
   | "fulfillment_failed"
   | "fulfillment_submitted"
   | "payment_confirmed"
+  | "inventory_released_for_fulfillment"
   | "returned_refunded"
   | "shipped";
 
@@ -122,8 +123,12 @@ export const createStorefrontOrderService = (options: {
   const now = options.now ?? (() => new Date());
   const retryMs = options.retryMs ?? DEFAULT_RETRY_MS;
 
-  const orderFor = async (ownerKey: string, orderId: string) => {
-    const [order] = await options.db
+  const orderFor = async (
+    ownerKey: string,
+    orderId: string,
+    tx?: CommerceDb,
+  ) => {
+    const query = (tx ?? options.db)
       .select()
       .from(commerceStorefrontOrders)
       .where(
@@ -133,6 +138,7 @@ export const createStorefrontOrderService = (options: {
         ),
       )
       .limit(1);
+    const [order] = await (tx ? query.for("update") : query);
     if (!order) throw new StorefrontOrderError("order_not_found");
 
     return order;
@@ -578,50 +584,66 @@ export const createStorefrontOrderService = (options: {
       requestedBy: string;
     }) => {
       if (!actionsEnabled) throw new StorefrontOrderError("action_disabled");
-      const order = await orderFor(input.ownerKey, input.orderId);
-      if (["cancelled_refunded", "fulfilled"].includes(order.status))
-        throw new StorefrontOrderError("cancellation_not_allowed");
-      const [created] = await options.db
-        .insert(commerceStorefrontOrderActions)
-        .values({
-          idempotency_key: input.idempotencyKey,
-          order_id: order.id,
-          owner_key: input.ownerKey,
-          reason: input.reason,
-          requested_by: input.requestedBy,
-        })
-        .onConflictDoNothing()
-        .returning();
-      const [known] = created
-        ? []
-        : await options.db
-            .select()
-            .from(commerceStorefrontOrderActions)
-            .where(
-              and(
-                eq(commerceStorefrontOrderActions.owner_key, input.ownerKey),
-                or(
-                  eq(
-                    commerceStorefrontOrderActions.idempotency_key,
-                    input.idempotencyKey,
-                  ),
-                  and(
-                    eq(commerceStorefrontOrderActions.order_id, order.id),
-                    eq(commerceStorefrontOrderActions.type, "cancel_refund"),
+      return options.db.transaction(async (tx) => {
+        const order = await orderFor(input.ownerKey, input.orderId, tx);
+        if (["cancelled_refunded", "fulfilled"].includes(order.status))
+          throw new StorefrontOrderError("cancellation_not_allowed");
+        const held = order.status === "inventory_review";
+        if (
+          held &&
+          (
+            await tx
+              .select({ id: commerceStorefrontFulfillmentJobs.id })
+              .from(commerceStorefrontFulfillmentJobs)
+              .where(eq(commerceStorefrontFulfillmentJobs.order_id, order.id))
+              .limit(1)
+          ).length
+        )
+          throw new StorefrontOrderError("cancellation_not_allowed");
+        const [created] = await tx
+          .insert(commerceStorefrontOrderActions)
+          .values({
+            idempotency_key: input.idempotencyKey,
+            order_id: order.id,
+            owner_key: input.ownerKey,
+            phase: held ? "fulfillment_cancelled" : "requested",
+            reason: input.reason,
+            requested_by: input.requestedBy,
+          })
+          .onConflictDoNothing()
+          .returning();
+        const [known] = created
+          ? []
+          : await tx
+              .select()
+              .from(commerceStorefrontOrderActions)
+              .where(
+                and(
+                  eq(commerceStorefrontOrderActions.owner_key, input.ownerKey),
+                  or(
+                    eq(
+                      commerceStorefrontOrderActions.idempotency_key,
+                      input.idempotencyKey,
+                    ),
+                    and(
+                      eq(commerceStorefrontOrderActions.order_id, order.id),
+                      eq(commerceStorefrontOrderActions.type, "cancel_refund"),
+                    ),
                   ),
                 ),
-              ),
-            )
-            .limit(1);
-      const action = created ?? known;
-      if (!action) throw new StorefrontOrderError("action_not_found");
-      if (created)
-        await options.db
-          .update(commerceStorefrontOrders)
-          .set({ status: "cancellation_requested", updated_at: now() })
-          .where(eq(commerceStorefrontOrders.id, order.id));
+              )
+              .limit(1);
+        const action = created ?? known;
+        if (!action || action.order_id !== order.id)
+          throw new StorefrontOrderError("action_not_found");
+        if (created)
+          await tx
+            .update(commerceStorefrontOrders)
+            .set({ status: "cancellation_requested", updated_at: now() })
+            .where(eq(commerceStorefrontOrders.id, order.id));
 
-      return action;
+        return action;
+      });
     },
     requestRefund: async (input: {
       caseId: string;
