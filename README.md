@@ -283,3 +283,34 @@ Custom providers and dynamic secrets need runtime verification.
 ## Delayed payments
 
 The payment service serializes webhook updates per checkout. Late failures cannot reopen a paid order. It checks settlement again when processing older Stripe receipts. Review orders processed by older versions against provider settlement records before fulfillment. Upgrading leaves historical orders unchanged.
+
+## Checkout reconciliation
+
+Use `createStorefrontPaymentReconciliation` from `@absolutejs/commerce/drizzle` in a trusted server job. Choose a reader from the stored installation. Stripe 0.25.1-beta.18 and NMI 0.1.0-beta.3 implement `readSettlement`.
+
+```ts
+const review = createStorefrontPaymentReconciliation({
+  db,
+  readerFor: async (installation) => loadReader(installation),
+  nmiOrderIdFor: async ({
+    ownerKey,
+    installationId,
+    checkoutIntentId,
+    transactionId,
+  }) =>
+    lookupMerchantOrder(
+      ownerKey,
+      installationId,
+      checkoutIntentId,
+      transactionId,
+    ),
+});
+const page = await review.audit({ ownerKey, installationId, limit: 10 });
+await Bun.write("reconciliation.json", JSON.stringify(page.evidence));
+```
+
+The default is read-only. Use `page.next` as `after` until null. Each page examines 1 to 50 local intents in ID order, one request at a time. Keep findings private. Only the counts in `page.evidence` belong in `absolute doctor --commerce --evidence reconciliation.json`. Empty or partial pages cannot confirm full coverage. Inspect a single checkout with `review.inspect({ownerKey, installationId, checkoutIntentId})`. Stalled means pending for 30 minutes by default. Multiple attempts indicate risk and require checking the fulfillment provider before retrying.
+
+For NMI, persist the exact transaction ID in `provider_session_id` and use the intent ID as merchant order ID. Omit the mapping above for that default. Legacy mappings must come from trusted storage scoped to all four inputs. For a white-label merchant use `providerFor` to select the NMI protocol explicitly. Bind the reader to that merchant's live query credentials. The NMI report does not prove live mode. This audit starts from existing intents and cannot discover unlinked charges.
+
+After authenticating the operator, checking downstream fulfillment history and confirming shipping data, construct a separate service with `allowRecovery: true`. Call `recover({ownerKey, installationId, checkoutIntentId, expectedReference, operatorId})` only for a reviewed `missing_order`. The expected reference is the Stripe session ID or NMI transaction ID. Recovery reads the provider again and atomically records the order, fulfillment job and operator in the confirmation event. It never charges, refunds, changes an existing order or retries an existing job. A provider change after readback remains possible. Repeat the audit after recovery and keep webhook processing enabled.

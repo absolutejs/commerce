@@ -5,6 +5,19 @@
 		{
 			"changes": [
 				{
+					"kind": "added",
+					"summary": "Audit checkout settlement and explicitly recover a missing order under a transaction lock.",
+					"symbols": [
+						"createStorefrontPaymentReconciliation"
+					]
+				}
+			],
+			"date": "2026-12-18",
+			"version": "0.40.1-beta.68"
+		},
+		{
+			"changes": [
+				{
 					"kind": "fixed",
 					"summary": "Serialize checkout updates, verify Stripe settlement on receipt replay and preserve paid status across late deliveries.",
 					"symbols": [

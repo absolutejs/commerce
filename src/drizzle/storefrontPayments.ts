@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import type {
+  CheckoutSession,
   PaymentProvider,
   PaymentWebhookEndpoint,
   PaymentWebhookEndpointManager,
@@ -26,6 +27,7 @@ import {
   isNull,
   lte,
   or,
+  gt,
   sql,
 } from "drizzle-orm";
 import type { CommerceDb } from "./queries";
@@ -156,6 +158,59 @@ const stableJson = (value: unknown): string => {
 export const storefrontCheckoutRequestDigest = (value: unknown) =>
   createHash("sha256").update(stableJson(value)).digest("hex");
 
+const recordPaidOrder = async (
+  transaction: CommerceDb,
+  intent: typeof commerceCheckoutIntents.$inferSelect,
+  session: Pick<
+    CheckoutSession,
+    | "id"
+    | "paymentReferenceId"
+    | "customerName"
+    | "customerEmail"
+    | "shippingAddress"
+  >,
+  recovery?: { source: "reconciliation"; operatorId: string; provider: string },
+) => {
+  const [order] = await transaction
+    .insert(commerceStorefrontOrders)
+    .values({
+      access_token_hash: intent.access_token_hash,
+      amount_cents: intent.quote.subtotalCents,
+      catalog_id: intent.catalog_id,
+      currency: intent.quote.currency,
+      customer_email: session.customerEmail,
+      customer_name: session.customerName,
+      intent_id: intent.id,
+      installation_id: intent.installation_id,
+      lines: intent.quote.lines,
+      owner_key: intent.owner_key,
+      provider_session_id: session.id,
+      provider_payment_id: session.paymentReferenceId ?? null,
+      shipping: session.shippingAddress,
+      status: "paid",
+    })
+    .onConflictDoNothing()
+    .returning();
+  if (!order) throw new StorefrontPaymentError("checkout_identity_conflict");
+  await transaction
+    .insert(commerceStorefrontFulfillmentJobs)
+    .values({
+      order_id: order.id,
+      payload: {
+        cart: intent.cart,
+        customerEmail: session.customerEmail,
+        quote: intent.quote,
+        shipping: session.shippingAddress,
+      },
+    })
+    .onConflictDoNothing();
+  await emitStorefrontOrderEvent(transaction, {
+    kind: "payment_confirmed",
+    orderId: order.id,
+    ownerKey: order.owner_key,
+    payload: recovery,
+  });
+};
 export const createStorefrontPaymentService = (options: {
   credentialAvailable: (ownerKey: string, alias: string) => Promise<boolean>;
   db: CommerceDb;
@@ -338,46 +393,7 @@ export const createStorefrontPaymentService = (options: {
         .set({ status, updated_at: new Date() })
         .where(eq(commerceCheckoutIntents.id, intent.id));
       if (!complete) return { duplicate: false, status };
-      const [order] = await transaction
-        .insert(commerceStorefrontOrders)
-        .values({
-          access_token_hash: intent.access_token_hash,
-          amount_cents: intent.quote.subtotalCents,
-          catalog_id: intent.catalog_id,
-          currency: intent.quote.currency,
-          customer_email: event.session.customerEmail,
-          customer_name: event.session.customerName,
-          intent_id: intent.id,
-          installation_id: installed.id,
-          lines: intent.quote.lines,
-          owner_key: intent.owner_key,
-          provider_session_id: event.session.id,
-          provider_payment_id: event.session.paymentReferenceId ?? null,
-          shipping: event.session.shippingAddress,
-          status: "paid",
-        })
-        .onConflictDoNothing()
-        .returning();
-      if (order)
-        await transaction
-          .insert(commerceStorefrontFulfillmentJobs)
-          .values({
-            order_id: order.id,
-            payload: {
-              cart: intent.cart,
-              customerEmail: event.session.customerEmail,
-              quote: intent.quote,
-              shipping: event.session.shippingAddress,
-            },
-          })
-          .onConflictDoNothing();
-      if (order)
-        await emitStorefrontOrderEvent(transaction, {
-          kind: "payment_confirmed",
-          orderId: order.id,
-          ownerKey: order.owner_key,
-        });
-
+      await recordPaidOrder(transaction, intent, event.session);
       return { duplicate: false, status };
     });
   };
@@ -1603,3 +1619,335 @@ export const createStorefrontPaymentService = (options: {
 export type StorefrontPaymentService = ReturnType<
   typeof createStorefrontPaymentService
 >;
+
+// Readers return a provider observation. Only the host chooses the installation
+// and any legacy merchant reference. Never accept an observation from HTTP.
+export type CheckoutSettlement = {
+  state:
+    | "paid"
+    | "pending"
+    | "failed"
+    | "reversed"
+    | "ambiguous"
+    | "missing"
+    | "unavailable";
+  provider: "stripe" | "nmi";
+  reference?: string;
+  merchantOrderId?: string;
+  ownerKey?: string;
+  amountCents?: number;
+  currency?: string;
+  paymentId?: string;
+  live?: boolean;
+  customerEmail?: string | null;
+  customerName?: string | null;
+  shippingAddress?: CheckoutSession["shippingAddress"];
+};
+export type CheckoutSettlementReader = {
+  readSettlement: (reference: string) => Promise<CheckoutSettlement>;
+};
+type Scope = { ownerKey: string; installationId: string };
+type Target = Scope & { checkoutIntentId: string };
+type Intent = typeof commerceCheckoutIntents.$inferSelect;
+type Recovery = { operatorId: string; expectedReference: string };
+type Finding =
+  | "matched"
+  | "pending"
+  | "stalled"
+  | "failed"
+  | "unpaid_order"
+  | "reversed"
+  | "missing_order"
+  | "missing_job"
+  | "duplicate_risk"
+  | "conflict"
+  | "unavailable"
+  | "recovered";
+
+export const createStorefrontPaymentReconciliation = (options: {
+  db: CommerceDb;
+  readerFor: (
+    installation: PaymentInstallation,
+  ) => Promise<CheckoutSettlementReader>;
+  /** Explicitly bind a white-label installation to the NMI protocol. */
+  providerFor?: (installation: PaymentInstallation) => "stripe" | "nmi";
+  nmiOrderIdFor?: (
+    input: Target & { transactionId: string },
+  ) => Promise<string>;
+  stalledAfterMs?: number;
+  allowRecovery?: boolean;
+}) => {
+  const stale = options.stalledAfterMs ?? 30 * 60_000;
+  if (!Number.isSafeInteger(stale) || stale < 1)
+    throw Error("Invalid checkout age");
+  const scope = (input: Scope) =>
+    and(
+      eq(commerceCheckoutIntents.owner_key, input.ownerKey),
+      eq(commerceCheckoutIntents.installation_id, input.installationId),
+    );
+  const install = (input: Scope) =>
+    and(
+      eq(commercePaymentInstallations.owner_key, input.ownerKey),
+      eq(commercePaymentInstallations.id, input.installationId),
+    );
+  const evaluate = async (
+    input: Target,
+    action?: Recovery,
+  ): Promise<Finding> => {
+    const filter = and(
+      scope(input),
+      eq(commerceCheckoutIntents.id, input.checkoutIntentId),
+    );
+    const [installed] = await options.db
+      .select()
+      .from(commercePaymentInstallations)
+      .where(install(input))
+      .limit(1);
+    if (!installed || installed.status !== "enabled") return "unavailable";
+    const [before] = await options.db
+      .select()
+      .from(commerceCheckoutIntents)
+      .where(filter)
+      .limit(1);
+    if (!before) return "conflict";
+    const reference = before.provider_session_id;
+    const waiting = (intent: Intent) =>
+      Date.now() - intent.created_at.getTime() >= stale ? "stalled" : "pending";
+    if (!reference)
+      return before.status === "creating" && !action
+        ? waiting(before)
+        : "conflict";
+    if (action && action.expectedReference !== reference) return "conflict";
+    const provider =
+      options.providerFor?.(installed) ?? installed.provider.toLowerCase();
+    if (provider !== "stripe" && provider !== "nmi") return "unavailable";
+    let observation: CheckoutSettlement;
+    let expected = input.checkoutIntentId;
+    const started = Date.now();
+    try {
+      if (provider === "nmi" && options.nmiOrderIdFor)
+        expected = await options.nmiOrderIdFor({
+          ownerKey: input.ownerKey,
+          installationId: installed.id,
+          checkoutIntentId: before.id,
+          transactionId: reference,
+        });
+      observation = await (
+        await options.readerFor(installed)
+      ).readSettlement(reference);
+    } catch {
+      return "unavailable";
+    }
+    if (!observation || observation.state === "unavailable")
+      return "unavailable";
+    if (
+      observation.provider !== provider ||
+      !expected?.trim() ||
+      observation.state === "missing" ||
+      observation.state === "ambiguous" ||
+      observation.reference !== reference ||
+      observation.merchantOrderId !== expected ||
+      (provider === "stripe" &&
+        (observation.ownerKey !== input.ownerKey || observation.live !== true))
+    )
+      return "conflict";
+    return options.db.transaction(async (tx): Promise<Finding> => {
+      // Keep provider IO outside the transaction. Recheck installation and intent
+      // under locks before making any local change.
+      const config = tx
+        .select()
+        .from(commercePaymentInstallations)
+        .where(install(input))
+        .limit(1);
+      const [active] = await (action ? config.for("share") : config);
+      if (
+        !active ||
+        active.status !== "enabled" ||
+        active.provider !== installed.provider ||
+        active.secret_alias !== installed.secret_alias ||
+        active.updated_at.getTime() !== installed.updated_at.getTime()
+      )
+        return "conflict";
+      const query = tx
+        .select()
+        .from(commerceCheckoutIntents)
+        .where(filter)
+        .limit(1);
+      const [intent] = await (action ? query.for("update") : query);
+      if (
+        !intent ||
+        intent.provider_session_id !== reference ||
+        intent.request_digest !== before.request_digest ||
+        Date.now() - started > 60_000
+      )
+        return "conflict";
+      const amount = intent.quote.subtotalCents,
+        currency = intent.quote.currency.toUpperCase();
+      if (
+        !Number.isSafeInteger(amount) ||
+        amount < 0 ||
+        !/^[A-Z]{3}$/.test(currency) ||
+        observation.amountCents !== amount ||
+        observation.currency?.toUpperCase() !== currency
+      )
+        return "conflict";
+      const orders = await tx
+        .select()
+        .from(commerceStorefrontOrders)
+        .where(
+          or(
+            eq(commerceStorefrontOrders.intent_id, intent.id),
+            and(
+              eq(commerceStorefrontOrders.installation_id, installed.id),
+              eq(commerceStorefrontOrders.provider_session_id, reference),
+            ),
+          ),
+        )
+        .limit(2);
+      const [order] = orders;
+      if (
+        orders.length > 1 ||
+        (order &&
+          (order.owner_key !== input.ownerKey ||
+            order.installation_id !== installed.id ||
+            order.intent_id !== intent.id ||
+            order.provider_session_id !== reference ||
+            order.amount_cents !== amount ||
+            order.currency.toUpperCase() !== currency ||
+            (order.provider_payment_id &&
+              order.provider_payment_id !== observation.paymentId)))
+      )
+        return "conflict";
+      if (observation.state === "reversed") return "reversed";
+      if (observation.state !== "paid") {
+        if (order || intent.status === "paid") return "unpaid_order";
+        if (observation.state === "failed") return "failed";
+        return observation.state === "pending" ? waiting(intent) : "conflict";
+      }
+      if (
+        (amount > 0 && !observation.paymentId?.trim()) ||
+        (provider === "nmi" && observation.paymentId !== reference)
+      )
+        return "conflict";
+      if (order) {
+        if (
+          intent.status !== "paid" ||
+          /refund|cancel|dispute/.test(order.status)
+        )
+          return "conflict";
+        const jobs = await tx
+          .select({
+            attempts: commerceStorefrontFulfillmentJobs.attempts,
+            status: commerceStorefrontFulfillmentJobs.status,
+            updated: commerceStorefrontFulfillmentJobs.updated_at,
+            lease: commerceStorefrontFulfillmentJobs.lease_expires_at,
+          })
+          .from(commerceStorefrontFulfillmentJobs)
+          .where(eq(commerceStorefrontFulfillmentJobs.order_id, order.id))
+          .limit(2);
+        if (!jobs.length) return "missing_job";
+        if (
+          jobs.length > 1 ||
+          jobs[0]!.attempts > 1 ||
+          ["quarantined", "failed", "retry"].includes(jobs[0]!.status)
+        )
+          return "duplicate_risk";
+        const job = jobs[0]!;
+        if (
+          job.status === "processing" &&
+          (!job.lease || job.lease.getTime() <= Date.now())
+        )
+          return "duplicate_risk";
+        if (
+          job.status === "pending" &&
+          Date.now() - job.updated.getTime() >= stale
+        )
+          return "stalled";
+        if (!["submitted", "processing", "pending"].includes(job.status))
+          return "conflict";
+        return "matched";
+      }
+      if (
+        intent.status === "paid" ||
+        !["open", "failed"].includes(intent.status)
+      )
+        return "conflict";
+      if (!action) return "missing_order";
+      await tx
+        .update(commerceCheckoutIntents)
+        .set({ status: "paid", updated_at: new Date() })
+        .where(eq(commerceCheckoutIntents.id, intent.id));
+      await recordPaidOrder(
+        tx,
+        intent,
+        {
+          id: reference,
+          paymentReferenceId: observation.paymentId,
+          customerName: observation.customerName ?? null,
+          customerEmail: observation.customerEmail ?? null,
+          shippingAddress: observation.shippingAddress ?? null,
+        },
+        { source: "reconciliation", operatorId: action.operatorId, provider },
+      );
+      return "recovered";
+    });
+  };
+  return {
+    inspect: (input: Target) => evaluate(input),
+    async recover(input: Target & Recovery) {
+      if (
+        options.allowRecovery !== true ||
+        !input.operatorId?.trim() ||
+        input.operatorId.length > 160 ||
+        !input.expectedReference?.trim()
+      )
+        throw Error(
+          "Explicit recovery authorization, operator and reference required",
+        );
+      return evaluate(input, {
+        operatorId: input.operatorId,
+        expectedReference: input.expectedReference,
+      });
+    },
+    async audit(input: Scope & { after?: string; limit?: number }) {
+      const limit = input.limit ?? 10;
+      if (!Number.isSafeInteger(limit) || limit < 1 || limit > 50)
+        throw Error("Audit 1 to 50 checkouts per page");
+      const observedAt = Date.now();
+      const rows = await options.db
+        .select({ id: commerceCheckoutIntents.id })
+        .from(commerceCheckoutIntents)
+        .where(
+          and(
+            scope(input),
+            input.after
+              ? gt(commerceCheckoutIntents.id, input.after)
+              : undefined,
+          ),
+        )
+        .orderBy(asc(commerceCheckoutIntents.id))
+        .limit(limit + 1);
+      const findings: Array<{ checkoutIntentId: string; outcome: Finding }> =
+        [];
+      const counts: Partial<Record<Finding, number>> = {};
+      for (const { id } of rows.slice(0, limit)) {
+        const outcome = await evaluate({ ...input, checkoutIntentId: id });
+        counts[outcome] = (counts[outcome] ?? 0) + 1;
+        findings.push({ checkoutIntentId: id, outcome });
+      }
+      const next = rows.length > limit ? rows[limit - 1]!.id : null;
+      return {
+        findings,
+        next,
+        evidence: {
+          contract: 1,
+          package: "@absolutejs/commerce",
+          kind: "checkout-reconciliation",
+          observedAt,
+          counts,
+          complete: !input.after && !next,
+        } as const,
+      };
+    },
+  };
+};
