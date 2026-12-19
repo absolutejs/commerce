@@ -179,7 +179,15 @@ export type MembershipChangeRequest = {
   effectiveAt: number;
   invoiceId: string;
 };
-export type MembershipQuote = { amount: number; currency: string };
+export type MembershipQuote = {
+  amount: number;
+  currency: string;
+  membershipAmount?: number;
+  tax?: number;
+  exclusiveTax?: number;
+  discount?: number;
+  itemKey?: string;
+};
 export type MembershipPlanProvider = {
   previewPlanChange: (
     request: MembershipChangeRequest,
@@ -213,7 +221,7 @@ async function pendingChange(db: CommerceDb, a: Account) {
 function eligible(a: Account, now: number) {
   const st = a.state;
   check(
-    st?.status === "paid" &&
+    (st?.status === "paid" || st?.status === "discounted") &&
       st.invoiceId &&
       st.start <= now &&
       st.end > now &&
@@ -223,7 +231,15 @@ function eligible(a: Account, now: number) {
   return st;
 }
 function samePrice(p: MembershipQuote, q: MembershipQuote) {
-  return p.amount === q.amount && p.currency === q.currency;
+  return (
+    p.amount === q.amount &&
+    p.currency === q.currency &&
+    p.membershipAmount === q.membershipAmount &&
+    p.tax === q.tax &&
+    p.exclusiveTax === q.exclusiveTax &&
+    p.discount === q.discount &&
+    p.itemKey === q.itemKey
+  );
 }
 export async function previewMembershipChange(
   db: CommerceDb,
@@ -269,7 +285,14 @@ export async function previewMembershipChange(
   const quote = await provider.previewPlanChange(request);
   check(
     Number.isSafeInteger(quote.amount) &&
-      quote.amount > 0 &&
+      quote.amount >= 0 &&
+      (quote.itemKey === undefined ||
+        (key(quote.itemKey) && quote.membershipAmount !== undefined)) &&
+      (quote.amount !== 0 || quote.membershipAmount === 0) &&
+      (quote.membershipAmount === undefined ||
+        (Number.isSafeInteger(quote.membershipAmount) &&
+          quote.membershipAmount >= 0 &&
+          quote.membershipAmount <= quote.amount)) &&
       /^[a-z]{3}$/.test(quote.currency),
   );
   const expiresAt = Math.min(now + 300000, st.end);
@@ -401,6 +424,22 @@ export async function reviewMembershipChange(
   return reconcileMembership(db, s, services);
 }
 
+function checkFunding(amount: MembershipQuote, status: "paid" | "discounted") {
+  check(
+    Number.isSafeInteger(amount.amount) &&
+      amount.amount >= 0 &&
+      (amount.itemKey === undefined || amount.membershipAmount !== undefined),
+  );
+  const member = amount.membershipAmount ?? amount.amount;
+  check(
+    Number.isSafeInteger(member) &&
+      member >= 0 &&
+      member <= amount.amount &&
+      (status === "paid"
+        ? member > 0
+        : member === 0 && amount.membershipAmount === 0),
+  );
+}
 function planTransition(
   a: Account,
   proof: MembershipProof,
@@ -425,16 +464,25 @@ function planTransition(
     return { state: transition(candidate, proof, now), apply: false };
   check(
     pending.status === "submitted" &&
-      proof.status === "paid" &&
+      (proof.status === "paid" || proof.status === "discounted") &&
       proof.invoiceId !== p.request.invoiceId,
   );
   const r = p.request;
+  const amount = r.kind === "downgrade" ? proof.renewal : proof.proration;
+  check(
+    amount &&
+      Number.isSafeInteger(amount.amount) &&
+      amount.amount >= 0 &&
+      amount.currency === p.quote.currency &&
+      amount.itemKey === p.quote.itemKey,
+  );
+  checkFunding(amount, proof.status);
   if (r.kind === "downgrade") {
     check(
       !proof.proration &&
         proof.start === r.end &&
         proof.renewal &&
-        samePrice(proof.renewal, p.quote) &&
+        proof.renewal.amount <= p.quote.amount &&
         proof.scheduleId === pending.reference,
     );
     return { state: transition(candidate, proof, now), apply: true };
@@ -457,7 +505,9 @@ function planTransition(
       a.state.start === r.start,
   );
   const state = transition({ ...candidate, state: null }, proof, now);
-  const before = a.state.periodAllowance ?? a.allowance;
+  const before = a.state.periodAllowance ?? (a.state.paid ? a.allowance : 0);
+  if (proof.status === "discounted")
+    return { state: { ...state, periodAllowance: before }, apply: true };
   const delta = Number(
     (BigInt(p.target.allowance - a.allowance) * BigInt(r.end - r.effectiveAt)) /
       BigInt(r.end - r.start),
@@ -519,6 +569,11 @@ function transition(
   check(
     p.status === "trial" || p.status === "paid" || p.status === "discounted",
   );
+  if (p.status !== "trial") {
+    check(!(p.proration && p.renewal));
+    const funding = p.proration ?? p.renewal;
+    if (funding) checkFunding(funding, p.status);
+  }
   const invoiceId = p.status === "trial" ? null : key(p.invoiceId);
   if (old?.invoiceId) {
     check(
@@ -545,7 +600,10 @@ function access(a: Account, now: number) {
   const st = a.state;
   const through = st
     ? Math.min(
-        st.end + (st.status === "failed" && st.paid ? a.grace_ms : 0),
+        st.end +
+          (st.status === "failed" && (st.paid || st.periodAllowance)
+            ? a.grace_ms
+            : 0),
         st.cancelAt ?? Infinity,
       )
     : 0;
@@ -562,7 +620,7 @@ export async function getMembership(db: CommerceDb, s: MembershipScope) {
 }
 function credit(a: Account): MembershipCredit | null {
   const st = a.state;
-  if (!a.allowance || !st?.paid) return null;
+  if (!a.allowance || !st || (!st.paid && !st.periodAllowance)) return null;
   return {
     kind: "subscription",
     membershipId: a.id,

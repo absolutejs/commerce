@@ -7,6 +7,26 @@
 				{
 					"kind": "breaking",
 					"migration": {
+						"instruction": "Upgrade the Stripe adapter to beta.22 and refresh old previews as described in the migration guide",
+						"manual": true
+					},
+					"summary": "Verify full renewal ceilings and isolate service credits from discounted membership access and paid add-ons",
+					"symbols": [
+						"MembershipQuote",
+						"MembershipProof",
+						"previewMembershipChange",
+						"confirmMembershipChange"
+					]
+				}
+			],
+			"date": "2026-12-19",
+			"version": "0.40.1-beta.79"
+		},
+		{
+			"changes": [
+				{
+					"kind": "breaking",
+					"migration": {
 						"instruction": "Install commerce_membership_changes before reconciling and upgrade Billing and Stripe per README",
 						"manual": true
 					},

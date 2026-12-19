@@ -718,6 +718,7 @@ if (process.env.COMMERCE_TEST_PG_SOCKET)
     discountScenario,
     giftScenario,
     loyaltyScenario,
+    discountPlanScenario,
     planScenario,
     membershipScenario,
     disputeScenario,
@@ -2787,6 +2788,161 @@ async function planScenario({
     await expect(
       schema.confirmMembershipChange(db, scope, other, provider),
     ).rejects.toThrow();
+  } finally {
+    setSystemTime();
+  }
+}
+
+test("discounted plan transitions", () => fixture(discountPlanScenario), 30000);
+async function discountPlanScenario({
+  db,
+  ownerKey,
+  installationId,
+}: Awaited<ReturnType<typeof setup>>) {
+  const { setSystemTime } = await import("bun:test");
+  const now = Math.floor(Date.now() / 1000) * 1000;
+  try {
+    setSystemTime(new Date(now));
+    const s = {
+      ownerKey,
+      installationId,
+      customerId: "customer",
+      planId: "base",
+    };
+    const remote = {
+      subscriptionId: "sub_offer",
+      providerCustomerId: "cus",
+      priceId: "price_base",
+    };
+    await schema.bindMembership(db, {
+      ...s,
+      ...remote,
+      provider: "stripe",
+      allowance: 100,
+    });
+    const old = {
+      ...remote,
+      cancelAt: null,
+      status: "paid" as const,
+      start: now - 100000,
+      end: now + 100000,
+      invoiceId: "initial",
+    };
+    let proof: schema.MembershipProof = old;
+    const grants: schema.MembershipCredit[] = [];
+    const services = {
+      readSubscription: async () => proof,
+      applyCredit: async (_k: string, c: schema.MembershipCredit) =>
+        grants.push(c),
+    };
+    await schema.reconcileMembership(db, s, services);
+    const free = {
+      amount: 0,
+      membershipAmount: 0,
+      currency: "usd",
+      tax: 0,
+      discount: 500,
+      itemKey: "mapped",
+    };
+    let quote = { ...free };
+    const provider = {
+      previewPlanChange: async () => quote,
+      submitPlanChange: async (r: schema.MembershipChangeRequest) => ({
+        reference: r.kind === "upgrade" ? "offer" : "schedule",
+      }),
+    };
+    const offer = await schema.previewMembershipChange(
+      db,
+      s,
+      {
+        planId: "high",
+        priceId: "price_high",
+        allowance: 200,
+        kind: "upgrade",
+      },
+      provider,
+    );
+    await expect(
+      schema.confirmMembershipChange(db, s, { ...offer, tax: 1 }, provider),
+    ).rejects.toThrow();
+    await schema.confirmMembershipChange(db, s, offer, provider);
+    const changed = {
+      ...old,
+      priceId: "price_high",
+      invoiceId: "offer",
+      status: "discounted" as const,
+      proration: { ...free, oldPriceId: old.priceId, effectiveAt: now },
+    };
+    proof = { ...changed, status: "paid" };
+    await expect(schema.reconcileMembership(db, s, services)).rejects.toThrow();
+    proof = changed;
+    expect(await schema.reconcileMembership(db, s, services)).toMatchObject({
+      active: true,
+      planId: "high",
+      status: "discounted",
+    });
+    const high = { ...s, planId: "high" };
+    await schema.reconcileMembership(db, high, services);
+    expect(grants.map((c) => c.allowance)).toEqual([100]);
+    quote = {
+      ...free,
+      amount: 700,
+      membershipAmount: 500,
+      tax: 50,
+      discount: 0,
+    };
+    const down = await schema.previewMembershipChange(
+      db,
+      high,
+      {
+        planId: "base",
+        priceId: old.priceId,
+        allowance: 100,
+        kind: "downgrade",
+      },
+      provider,
+    );
+    await schema.confirmMembershipChange(db, high, down, provider);
+    setSystemTime(new Date(old.end + 1));
+    const next = {
+      ...old,
+      start: old.end,
+      end: old.end + 200000,
+      scheduleId: "schedule",
+      invoiceId: "renewed",
+    };
+    for (const renewal of [
+      { ...quote, amount: 701 },
+      { ...quote, membershipAmount: undefined },
+      { ...quote, amount: 600, itemKey: "other" },
+      { ...quote, currency: "eur" },
+      { ...quote, membershipAmount: 0 },
+    ]) {
+      proof = { ...next, renewal };
+      await expect(
+        schema.reconcileMembership(db, high, services),
+      ).rejects.toThrow();
+    }
+    proof = {
+      ...next,
+      status: "discounted",
+      renewal: { ...free, amount: 200 },
+    };
+    expect(await schema.reconcileMembership(db, high, services)).toMatchObject({
+      active: true,
+      status: "discounted",
+      planId: "base",
+    });
+    expect(grants).toHaveLength(1);
+    setSystemTime(new Date(next.end + 1));
+    proof = {
+      ...old,
+      start: next.end,
+      end: next.end + 10000,
+      invoiceId: "full",
+    };
+    await schema.reconcileMembership(db, s, services);
+    expect(grants.map((c) => c.allowance)).toEqual([100, 100]);
   } finally {
     setSystemTime();
   }
