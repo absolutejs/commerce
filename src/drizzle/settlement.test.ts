@@ -38,6 +38,7 @@ async function setup(
     schema.commerceMemberships,
     schema.commerceMembershipCollections,
     schema.commerceMembershipChanges,
+    schema.commerceMembershipActions,
     schema.commerceRenewalWorkers,
     schema.commerceMembershipAccounts,
     schema.commerceMembershipInvoices,
@@ -722,6 +723,7 @@ if (process.env.COMMERCE_TEST_PG_SOCKET)
     loyaltyScenario,
     discountPlanScenario,
     planScenario,
+    selfScenario,
     workerScenario,
     renewalGuardScenario,
     membershipScenario,
@@ -3351,4 +3353,277 @@ async function workerScenario({
   ).rejects.toThrow("lease expired");
   expect((await run()).status).toBe("busy");
   expect((await schema.auditRenewalWorker(db, "other")).stalled).toBeTrue();
+}
+
+test(
+  "self-service membership approval, card replacement and cancellation",
+  () => fixture(selfScenario),
+  30000,
+);
+async function selfScenario({
+  db,
+  ownerKey,
+  installationId,
+}: Awaited<ReturnType<typeof setup>>) {
+  const now = Date.now();
+  let customerId = "a",
+    calls = 0,
+    cardWrites = 0,
+    verified = false,
+    lost = true,
+    cancelCalls = 0;
+  const proof = new Map<string, schema.MembershipProof>();
+  const credits = new Map<string, schema.MembershipCredit>();
+  const provider: schema.MembershipSelfServiceProvider = {
+    readSubscription: async (id) => proof.get(id)!,
+    applyCredit: async (id, c) => credits.set(id, c),
+    restoreRenewals: async () => {},
+    previewPlanChange: async () => ({ amount: 500, currency: "usd" }),
+    submitPlanChange: async (r) => {
+      calls++;
+      return { reference: r.changeId };
+    },
+    inspectMembershipCancellation: async () => null,
+    startMembershipCard: async () => ({
+      setupId: "seti_1",
+      clientSecret: "PRIVATE_MARKER",
+    }),
+    verifyMembershipCard: async () => {
+      if (!verified) throw Error("unfinished");
+    },
+    applyMembershipCard: async (_r, id) => {
+      expect(id).toBe("seti_1");
+      cardWrites++;
+    },
+    changeMembershipCancellation: async (r, mode) => {
+      cancelCalls++;
+      const old = proof.get(r.subscriptionId)!;
+      proof.set(
+        r.subscriptionId,
+        mode === "now"
+          ? { ...old, status: "cancelled", cancelAt: null }
+          : { ...old, cancelAt: mode === "resume" ? null : r.end },
+      );
+      if (lost) {
+        lost = false;
+        throw Error("lost response");
+      }
+    },
+  };
+  const identify = async () => ({
+    ownerKey,
+    installationId,
+    customerId,
+    planId: "basic",
+  });
+  const self = schema.createMembershipSelfService(db, {
+    identify,
+    resolve: async () => provider,
+    catalog: async (_s, planId) => ({
+      kind: planId === "small" ? "downgrade" : "upgrade",
+      planId,
+      priceId: "price_" + planId,
+      allowance: planId === "small" ? 10 : 200,
+      renewal: limit80,
+    }),
+  });
+  for (const c of ["a", "b", "c"]) {
+    const remote = {
+      subscriptionId: "sub_" + c,
+      providerCustomerId: "cus_" + c,
+      priceId: "price_basic",
+    };
+    const s = { ...(await identify()), customerId: c };
+    const id = await schema.bindMembership(
+      db,
+      { ...s, ...remote, provider: "stripe", allowance: 100, renewal: limit80 },
+      mockGuard(),
+    );
+    proof.set(remote.subscriptionId, {
+      ...remote,
+      guardId: id,
+      start: now - 100000,
+      end: now + 100000000,
+      status: "paid",
+      cancelAt: null,
+      invoiceId: "in_" + c,
+    });
+    await schema.reconcileMembership(db, s, provider);
+  }
+  const version = async () => (await self.summary()).version;
+  const quote = await self.previewPlan("pro");
+  await expect(
+    schema.confirmMembershipChange(
+      db,
+      await identify(),
+      quote,
+      provider,
+      ops80,
+    ),
+  ).rejects.toThrow();
+  await expect(self.approvePlan({ ...quote, amount: 499 })).rejects.toThrow();
+  await expect(
+    self.approvePlan({ ...quote, planId: "small" }),
+  ).rejects.toThrow();
+  await expect(
+    self.approvePlan({ ...quote, renewal: { ...limit80, maximum: 2000 } }),
+  ).rejects.toThrow();
+  expect((await self.approvePlan(quote)).status).toBe("awaiting_operator");
+  expect(calls).toBe(0);
+  await expect(
+    schema.authorizeMembershipUpgrade(
+      db,
+      await identify(),
+      quote.changeId,
+      provider,
+      { ...ops80, authorize: async () => false },
+    ),
+  ).rejects.toThrow();
+  const v = await version();
+  const race = await Promise.allSettled(
+    [500, 300].map((maximum) =>
+      self.approveRenewal({ version: v, maximum, currency: "usd" }),
+    ),
+  );
+  expect(race.filter((r) => r.status === "fulfilled")).toHaveLength(1);
+  await expect(
+    schema.authorizeMembershipUpgrade(
+      db,
+      await identify(),
+      quote.changeId,
+      provider,
+      ops80,
+    ),
+  ).rejects.toThrow();
+  await expect(
+    self.approveRenewal({
+      version: await version(),
+      maximum: 2000,
+      currency: "eur",
+    }),
+  ).rejects.toThrow();
+  await self.approveRenewal({
+    version: await version(),
+    maximum: 2000,
+    currency: "usd",
+  });
+  const card = await self.beginCard({
+    version: await version(),
+    consent: true,
+  });
+  expect(
+    JSON.stringify(await db.select().from(schema.commerceMembershipActions)),
+  ).not.toContain("PRIVATE_MARKER");
+  await expect(self.finishCard(card.actionId)).rejects.toThrow();
+  verified = true;
+  customerId = "b";
+  await expect(self.finishCard(card.actionId)).rejects.toThrow();
+  await expect(self.approvePlan(quote)).rejects.toThrow();
+  const approved = await self.previewPlan("pro");
+  await self.approvePlan(approved);
+  const { setSystemTime } = await import("bun:test");
+  try {
+    setSystemTime(new Date(approved.expiresAt));
+    await expect(
+      schema.authorizeMembershipUpgrade(
+        db,
+        await identify(),
+        approved.changeId,
+        provider,
+        ops80,
+      ),
+    ).rejects.toThrow();
+  } finally {
+    setSystemTime();
+  }
+  const revoked = await self.previewPlan("pro");
+  await self.approvePlan(revoked);
+  expect((await self.summary()).awaitingOperator?.changeId).toBe(
+    revoked.changeId,
+  );
+  await self.withdrawUpgrade(revoked.changeId);
+  await expect(
+    schema.authorizeMembershipUpgrade(
+      db,
+      await identify(),
+      revoked.changeId,
+      provider,
+      ops80,
+    ),
+  ).rejects.toThrow();
+  const fresh = await self.previewPlan("pro");
+  await self.approvePlan(fresh);
+  await schema.authorizeMembershipUpgrade(
+    db,
+    await identify(),
+    fresh.changeId,
+    provider,
+    ops80,
+  );
+  expect(calls).toBe(1);
+  customerId = "c";
+  expect((await self.approvePlan(await self.previewPlan("small"))).status).toBe(
+    "scheduled",
+  );
+  expect((await self.summary()).pendingPlan).toBe("small");
+  expect((await self.summary()).cancellationReview).toBe("plan_change");
+  await expect(
+    self.cancellation({ version: await version(), mode: "period_end" }),
+  ).rejects.toThrow();
+  const otherCard = await self.beginCard({
+    version: await version(),
+    consent: true,
+  });
+  await self.finishCard(otherCard.actionId);
+  await expect(
+    self.approveRenewal({
+      version: await version(),
+      maximum: 3000,
+      currency: "usd",
+    }),
+  ).rejects.toThrow();
+  customerId = "a";
+  await self.finishCard(card.actionId);
+  await self.finishCard(card.actionId);
+  expect(cardWrites).toBe(2);
+  await expect(
+    self.cancellation({
+      version: await version(),
+      mode: "now",
+      confirmNoRefund: false,
+    } as never),
+  ).rejects.toThrow();
+  expect(cancelCalls).toBe(0);
+  await expect(
+    self.cancellation({ version: await version(), mode: "period_end" }),
+  ).rejects.toThrow("lost response");
+  const pending = await self.summary();
+  expect(pending.pendingAction).toBeTruthy();
+  await expect(
+    self.approveRenewal({
+      version: pending.version,
+      maximum: 3000,
+      currency: "usd",
+    }),
+  ).rejects.toThrow();
+  await self.retryPending(pending.pendingAction!);
+  expect((await self.summary()).cancelAt).toBe(now + 100000000);
+  expect(
+    (await self.cancellation({ version: await version(), mode: "resume" }))
+      .active,
+  ).toBeTrue();
+  expect((await self.summary()).cancelAt).toBeNull();
+  expect(
+    (
+      await self.cancellation({
+        version: await version(),
+        mode: "now",
+        confirmNoRefund: true,
+      })
+    ).active,
+  ).toBeFalse();
+  expect([...credits.values()].at(-1)?.revoked).toBeTrue();
+  await expect(
+    self.cancellation({ version: await version(), mode: "resume" }),
+  ).rejects.toThrow();
 }

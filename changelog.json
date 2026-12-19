@@ -5,6 +5,38 @@
 		{
 			"changes": [
 				{
+					"kind": "added",
+					"summary": "Scope embedded card setup, renewal consent, plan approval and verified cancellations to authenticated memberships",
+					"symbols": [
+						"createMembershipSelfService",
+						"MembershipSelfServiceProvider",
+						"MembershipAction",
+						"commerceMembershipActions",
+						"getMembershipUpgradeApproval",
+						"authorizeMembershipUpgrade"
+					]
+				},
+				{
+					"kind": "changed",
+					"summary": "Track customer approvals and block conflicting operations until provider confirmation",
+					"symbols": [
+						"commerceDrizzleSchema",
+						"MembershipProposal",
+						"RenewalGuard",
+						"previewMembershipChange",
+						"confirmMembershipChange",
+						"processMembershipRenewal",
+						"runMembershipRenewals",
+						"reconcileMembership"
+					]
+				}
+			],
+			"date": "2026-12-19",
+			"version": "0.40.1-beta.82"
+		},
+		{
+			"changes": [
+				{
 					"kind": "changed",
 					"summary": "Add worker progress storage and resume interrupted invoice collection",
 					"symbols": [

@@ -1,6 +1,7 @@
-import { and, eq, gt, inArray } from "drizzle-orm";
+import { and, eq, gt, inArray, ne } from "drizzle-orm";
 import {
   commerceMembershipCollections as collections,
+  commerceMembershipActions as actions,
   commerceMembershipChanges as changes,
   commerceMembershipAccounts as accounts,
   commerceMembershipInvoices as invoices,
@@ -146,6 +147,8 @@ export type MembershipAuthorization = {
   ) => Promise<boolean>;
 };
 export type RenewalGuard = {
+  control?: string;
+  pendingAction?: string;
   limit: RenewalLimit;
   from: number | null;
   itemKey?: string;
@@ -232,7 +235,7 @@ async function operator(
 }
 function ready(a: Account) {
   const g = a.renewal_guard;
-  check(g && g.from && !g.window);
+  check(g && g.from && !g.window && !g.pendingAction);
   return g;
 }
 export async function enrollMembershipRenewals(
@@ -349,7 +352,19 @@ export async function processMembershipRenewal(
   }
   const g = ready(a);
   const st = a.state;
-  if (st?.status === "cancelled") return { status: "cancelled" } as const;
+  if (st?.status === "cancelled") {
+    if (a.synced_revision !== a.revision) {
+      check(services.applyCredit);
+      await syncMembershipCredit(db, s, services.applyCredit);
+    }
+    return { status: "cancelled" } as const;
+  }
+  if (st?.cancelAt && st.cancelAt <= Date.now()) {
+    const result = await reconcileMembership(db, s, services);
+    return result.status === "cancelled"
+      ? ({ status: "cancelled" } as const)
+      : ({ status: "review" } as const);
+  }
   const start = Math.max(g.from!, st?.end ?? 0);
   const pending = await pendingChange(db, a);
   if (
@@ -419,7 +434,8 @@ export async function processMembershipRenewal(
         locked &&
           locked.revision === a.revision &&
           locked.plan_id === a.plan_id &&
-          ready(locked).from === g.from,
+          ready(locked).from === g.from &&
+          ready(locked).control === g.control,
       );
       check((await pendingChange(tx, locked))?.id === pending?.id);
       const row = await collection(tx, a, start);
@@ -631,6 +647,8 @@ export type MembershipPlanProvider = Pick<
   ) => Promise<{ reference: string }>;
 };
 export type MembershipProposal = {
+  customerQuote?: true;
+  control?: string;
   request: MembershipChangeRequest;
   target: MembershipTarget;
   quote: MembershipQuote;
@@ -680,6 +698,15 @@ export async function previewMembershipChange(
   s: MembershipScope,
   target: MembershipTarget,
   provider: MembershipPlanProvider,
+) {
+  return previewPlan(db, s, target, provider, false);
+}
+async function previewPlan(
+  db: CommerceDb,
+  s: MembershipScope,
+  target: MembershipTarget,
+  provider: MembershipPlanProvider,
+  customer: boolean,
 ) {
   const a = await load(db, s),
     now = Date.now(),
@@ -751,8 +778,25 @@ export async function previewMembershipChange(
       expiresAt,
       planId: a.plan_id,
       revision: a.revision,
+      control: ready(a).control,
+      ...(customer ? { customerQuote: true as const } : {}),
     },
   });
+  return customerQuote({
+    request,
+    quote,
+    target,
+    expiresAt,
+    planId: s.planId,
+    revision: a.revision,
+  });
+}
+function customerQuote({
+  quote,
+  request,
+  target,
+  expiresAt,
+}: MembershipProposal) {
   return {
     ...quote,
     renewal: target.renewal,
@@ -783,6 +827,10 @@ export async function confirmMembershipChange(
       and(eq(changes.account_id, a.id), eq(changes.id, key(approval.changeId))),
     );
   check(proposal);
+  if (proposal.proposal.customerQuote) {
+    const receipt = await lookupAction(db, a, proposal.id);
+    check(receipt.action.kind === "plan" && receipt.status === "approved");
+  }
   const op =
     proposal.proposal.request.kind === "upgrade" &&
     proposal.status !== "submitted" &&
@@ -814,6 +862,10 @@ export async function confirmMembershipChange(
       .for("update");
     check(locked && row && locked.plan_id === s.planId);
     const p = row.proposal;
+    if (p.customerQuote) {
+      const receipt = await lookupAction(tx, locked, row.id);
+      check(receipt.action.kind === "plan" && receipt.status === "approved");
+    }
     check(
       p.target.renewal.maximum === approval.renewal.maximum &&
         p.target.renewal.currency === approval.renewal.currency &&
@@ -823,7 +875,11 @@ export async function confirmMembershipChange(
     if (row.status === "submitted" || row.status === "applied") return row;
     check(row.status === "quoted" || row.status === "submitting");
     eligible(locked, Date.now());
-    check(p.revision === locked.revision && p.expiresAt > Date.now());
+    check(
+      p.revision === locked.revision &&
+        p.control === ready(locked).control &&
+        p.expiresAt > Date.now(),
+    );
     const [taken] = await tx
       .select({ id: accounts.id })
       .from(accounts)
@@ -1160,6 +1216,7 @@ export async function reconcileMembership(
       .for("update");
     check(locked && locked.plan_id === a.plan_id);
     const pending = await pendingChange(tx, locked);
+    check(!locked.renewal_guard?.pendingAction);
     let verified = pending;
     if (proof.status !== "cancelled") {
       const guard = ready(locked);
@@ -1386,4 +1443,567 @@ export async function reconcileMembershipEvent(
     },
     services,
   );
+}
+
+type CardRequest = Enrollment & {
+  scheduleId?: string;
+  nextPriceId?: string;
+  itemKey?: string;
+  end: number;
+  actionId: string;
+};
+type Cancellation = "period_end" | "resume" | "now";
+export type MembershipSelfServiceProvider = MembershipServices &
+  MembershipPlanProvider & {
+    inspectMembershipCancellation: (
+      request: CardRequest,
+    ) => Promise<"invoice" | "plan_change" | "review" | null>;
+    startMembershipCard: (
+      request: CardRequest,
+    ) => Promise<{ setupId: string; clientSecret: string }>;
+    verifyMembershipCard: (
+      request: CardRequest,
+      setupId: string,
+    ) => Promise<void>;
+    applyMembershipCard: (
+      request: CardRequest,
+      setupId: string,
+    ) => Promise<void>;
+    changeMembershipCancellation: (
+      request: CardRequest,
+      mode: Cancellation,
+    ) => Promise<void>;
+  };
+export type MembershipAction =
+  | {
+      kind: "limit";
+      previous: RenewalLimit;
+      renewal: RenewalLimit;
+      from: number;
+    }
+  | { kind: "plan"; quote: ReturnType<typeof customerQuote> }
+  | { kind: "card"; setupId: string }
+  | { kind: "cancel"; mode: Cancellation; end: number; noRefund: boolean };
+
+type Action = typeof actions.$inferSelect;
+type Options = {
+  identify: () => Promise<MembershipScope>;
+  resolve: (
+    installationId: string,
+    provider: string,
+  ) => Promise<MembershipSelfServiceProvider>;
+  catalog: (
+    scope: MembershipScope,
+    targetPlanId: string,
+  ) => Promise<MembershipTarget>;
+};
+function version(a: Account) {
+  return [a.id, a.revision, a.renewal_guard?.control ?? ""].join(".");
+}
+function actionData(
+  a: Account,
+  id: string,
+  action: MembershipAction,
+  status: string,
+) {
+  return {
+    id,
+    action,
+    account_id: a.id,
+    plan_id: a.plan_id,
+    version: version(a),
+    status,
+  };
+}
+async function lockCustomer(
+  tx: CommerceDb,
+  s: MembershipScope,
+  expected: string,
+  card = false,
+) {
+  const [a] = await tx.select().from(accounts).where(scope(s)).for("update");
+  check(
+    a &&
+      version(a) === expected &&
+      a.state &&
+      a.state.status !== "cancelled" &&
+      !a.renewal_guard?.window,
+  );
+  const pending = await pendingChange(tx, a);
+  check(
+    !pending ||
+      (card &&
+        pending.status === "submitted" &&
+        pending.proposal.request.kind === "downgrade"),
+  );
+  await installation(tx, s, a.provider);
+  return a;
+}
+function requestFor(a: Account, actionId: string): CardRequest {
+  const g = a.renewal_guard;
+  check(g?.from && !g.window && a.state);
+  return {
+    ...identity(a),
+    priceId: a.price_id,
+    currency: g.limit.currency,
+    end: a.state.end,
+    itemKey: g.itemKey,
+    actionId,
+  };
+}
+async function cardRequest(db: CommerceDb, a: Account, id: string) {
+  const r = requestFor(a, id);
+  const pending = await pendingChange(db, a);
+  if (pending) {
+    check(
+      pending.status === "submitted" &&
+        pending.proposal.request.kind === "downgrade" &&
+        pending.reference,
+    );
+    r.scheduleId = pending.reference;
+    r.nextPriceId = pending.proposal.target.priceId;
+  }
+  return r;
+}
+async function lookupAction(db: CommerceDb, a: Account, id: string) {
+  const [row] = await db
+    .select()
+    .from(actions)
+    .where(
+      and(
+        eq(actions.id, key(id)),
+        eq(actions.account_id, a.id),
+        eq(actions.plan_id, a.plan_id),
+      ),
+    );
+  check(row);
+  return row;
+}
+/** Read the exact current approval for an operator or the authenticated customer. */
+export async function getMembershipUpgradeApproval(
+  db: CommerceDb,
+  s: MembershipScope,
+) {
+  const a = await load(db, s);
+  if (
+    !a.renewal_guard?.from ||
+    a.renewal_guard.pendingAction ||
+    a.renewal_guard.window ||
+    (await pendingChange(db, a))
+  )
+    return null;
+  const [row] = await db
+    .select()
+    .from(actions)
+    .where(
+      and(
+        eq(actions.account_id, a.id),
+        eq(actions.version, version(a)),
+        eq(actions.status, "approved"),
+      ),
+    )
+    .limit(1);
+  if (
+    row?.action.kind !== "plan" ||
+    row.action.quote.kind !== "upgrade" ||
+    row.action.quote.expiresAt <= Date.now()
+  )
+    return null;
+  return row.action.quote;
+}
+
+async function applyAction(
+  db: CommerceDb,
+  s: MembershipScope,
+  a: Account,
+  row: Action,
+  provider: MembershipSelfServiceProvider,
+) {
+  const action = row.action;
+  check(
+    a.renewal_guard?.pendingAction === row.id &&
+      row.status === "applying" &&
+      version(a) === row.version,
+  );
+  const r = requestFor(a, row.id);
+  let proof: MembershipProof | undefined;
+  if (action.kind === "card")
+    await provider.applyMembershipCard(
+      await cardRequest(db, a, row.id),
+      action.setupId,
+    );
+  else {
+    check(action.kind === "cancel");
+    await provider.changeMembershipCancellation(r, action.mode);
+    proof = await provider.readSubscription(
+      r.subscriptionId,
+      a.installation_id,
+      a.provider,
+    );
+    check(
+      proof.status === "cancelled" ||
+        (action.mode !== "now" &&
+          "end" in proof &&
+          proof.end === action.end &&
+          proof.cancelAt === (action.mode === "resume" ? null : action.end)),
+    );
+  }
+  const snapshot = proof;
+  await db.transaction(async (tx) => {
+    const locked = await lockCustomer(
+      tx,
+      s,
+      row.version,
+      action.kind === "card",
+    );
+    check(locked.renewal_guard?.pendingAction === row.id);
+    await tx
+      .update(accounts)
+      .set({
+        renewal_guard: {
+          ...locked.renewal_guard,
+          pendingAction: undefined,
+          control: row.id,
+        },
+      })
+      .where(eq(accounts.id, a.id));
+    if (snapshot)
+      await reconcileMembership(tx, s, {
+        readSubscription: async () => snapshot,
+      });
+    await tx
+      .update(actions)
+      .set({ status: "applied" })
+      .where(eq(actions.id, row.id));
+  });
+  if (provider.applyCredit)
+    await syncMembershipCredit(db, s, provider.applyCredit);
+  return getMembership(db, s);
+}
+
+/** Resolve the customer's authenticated session and trusted catalog on the server for every call. */
+export function createMembershipSelfService(db: CommerceDb, options: Options) {
+  async function context() {
+    const s = await options.identify();
+    const a = await load(db, s);
+    return {
+      a,
+      s,
+      provider: await options.resolve(a.installation_id, a.provider),
+    };
+  }
+  async function cancellationReview(
+    a: Account,
+    provider: MembershipSelfServiceProvider,
+  ) {
+    if (!a.state || a.state.status === "cancelled") return "inactive" as const;
+    if (a.renewal_guard?.pendingAction || a.renewal_guard?.window)
+      return "pending" as const;
+    if (await pendingChange(db, a)) return "plan_change" as const;
+    if (a.state.status === "failed" || (await collection(db, a, a.state.end)))
+      return "invoice" as const;
+    try {
+      return await provider.inspectMembershipCancellation(
+        requestFor(a, crypto.randomUUID()),
+      );
+    } catch {
+      return "review" as const;
+    }
+  }
+  async function cancellation(
+    input:
+      | { version: string; mode: "resume" | "period_end" }
+      | { version: string; mode: "now"; confirmNoRefund: true },
+  ) {
+    const { s, provider, a: current } = await context();
+    check(
+      input.version === version(current) &&
+        (await cancellationReview(current, provider)) === null,
+    );
+    const { mode } = input;
+    check(
+      mode === "resume" ||
+        mode === "period_end" ||
+        (mode === "now" && input.confirmNoRefund === true),
+    );
+    const id = crypto.randomUUID();
+    const { reserved, row } = await db.transaction(async (tx) => {
+      const a = await lockCustomer(tx, s, input.version);
+      const g = ready(a),
+        st = a.state!;
+      check(
+        st.end > Date.now() &&
+          st.status !== "failed" &&
+          (mode === "resume"
+            ? st.cancelAt === st.end
+            : mode === "now" || st.cancelAt === null),
+      );
+      check(!(await collection(tx, a, st.end)));
+      const [row] = await tx
+        .insert(actions)
+        .values(
+          actionData(
+            a,
+            id,
+            { kind: "cancel", mode, end: st.end, noRefund: mode === "now" },
+            "applying",
+          ),
+        )
+        .returning();
+      const [reserved] = await tx
+        .update(accounts)
+        .set({ renewal_guard: { ...g, pendingAction: id } })
+        .where(eq(accounts.id, a.id))
+        .returning();
+      check(row && reserved);
+      return { row, reserved };
+    });
+    return applyAction(db, s, reserved, row, provider);
+  }
+  return {
+    async summary() {
+      const { a, s, provider } = await context();
+      const g = a.renewal_guard;
+      check(g?.from);
+      const change = await pendingChange(db, a);
+      return {
+        ...access(a, Date.now()),
+        planId: a.plan_id,
+        version: version(a),
+        renewal: g.limit,
+        cancelAt: a.state?.cancelAt ?? null,
+        periodEnd: a.state?.end ?? null,
+        cancellationReview: await cancellationReview(a, provider),
+        awaitingOperator: await getMembershipUpgradeApproval(db, s),
+        pendingAction: g.pendingAction ?? null,
+        pendingPlan: change?.proposal.target.planId ?? null,
+      };
+    },
+    async withdrawUpgrade(changeId: string) {
+      const { s, a } = await context();
+      await db.transaction(async (tx) => {
+        const locked = await lockCustomer(tx, s, version(a));
+        ready(locked);
+        const row = await lookupAction(tx, a, changeId);
+        check(
+          row.status === "approved" &&
+            row.version === version(a) &&
+            row.action.kind === "plan" &&
+            row.action.quote.kind === "upgrade",
+        );
+        await tx
+          .update(actions)
+          .set({ status: "withdrawn" })
+          .where(eq(actions.id, row.id));
+      });
+    },
+    async approveRenewal(input: {
+      version: string;
+      maximum: number;
+      currency: string;
+    }) {
+      const { s } = await context();
+      const renewal = { maximum: input.maximum, currency: input.currency };
+      validateLimit(renewal);
+      return db.transaction(async (tx) => {
+        const a = await lockCustomer(tx, s, input.version);
+        const g = ready(a),
+          st = a.state!;
+        check(
+          renewal.currency === g.limit.currency &&
+            !st.cancelAt &&
+            st.end > Date.now() &&
+            st.status !== "failed" &&
+            !(await collection(tx, a, st.end)),
+        );
+        const id = crypto.randomUUID();
+        await tx
+          .insert(actions)
+          .values(
+            actionData(
+              a,
+              id,
+              { kind: "limit", previous: g.limit, renewal, from: st.end },
+              "applied",
+            ),
+          );
+        await tx
+          .update(accounts)
+          .set({ renewal_guard: { ...g, control: id, limit: renewal } })
+          .where(eq(accounts.id, a.id));
+        return { renewal, from: st.end };
+      });
+    },
+    async previewPlan(targetPlanId: string) {
+      const { s, provider, a } = await context();
+      const target = await options.catalog(s, key(targetPlanId));
+      check(
+        target.planId === targetPlanId &&
+          (target.kind !== "upgrade" ||
+            eligible(a, Date.now()).end - Date.now() >= 86400000),
+      );
+      return previewPlan(db, s, target, provider, true);
+    },
+    async approvePlan(approval: ReturnType<typeof customerQuote>) {
+      const { s, a, provider } = await context();
+      const quote = await db.transaction(async (tx) => {
+        const locked = await lockCustomer(tx, s, version(a));
+        const [change] = await tx
+          .select()
+          .from(changes)
+          .where(
+            and(
+              eq(changes.id, key(approval.changeId)),
+              eq(changes.account_id, a.id),
+            ),
+          )
+          .for("update");
+        check(
+          change && change.status === "quoted" && change.proposal.customerQuote,
+        );
+        const p = change.proposal,
+          q = customerQuote(p);
+        const st = eligible(locked, Date.now());
+        check(
+          p.planId === s.planId &&
+            p.revision === a.revision &&
+            p.control === ready(locked).control &&
+            q.expiresAt > Date.now() &&
+            q.planId === approval.planId &&
+            q.kind === approval.kind &&
+            q.expiresAt === approval.expiresAt &&
+            q.effectiveAt === approval.effectiveAt &&
+            samePrice(q, approval) &&
+            q.renewal.maximum === approval.renewal.maximum &&
+            q.renewal.currency === approval.renewal.currency &&
+            (q.kind !== "upgrade" || st.end - Date.now() >= 86400000),
+        );
+        await tx
+          .insert(actions)
+          .values(
+            actionData(a, change.id, { kind: "plan", quote: q }, "approved"),
+          )
+          .onConflictDoNothing();
+        const receipt = await lookupAction(tx, a, change.id);
+        check(
+          receipt.status === "approved" &&
+            receipt.action.kind === "plan" &&
+            receipt.version === version(a),
+        );
+        await tx
+          .update(actions)
+          .set({ status: "superseded" })
+          .where(
+            and(
+              eq(actions.account_id, a.id),
+              eq(actions.status, "approved"),
+              ne(actions.id, change.id),
+            ),
+          );
+        return q;
+      });
+      if (quote.kind === "upgrade")
+        return {
+          status: "awaiting_operator",
+          changeId: quote.changeId,
+          expiresAt: quote.expiresAt,
+        } as const;
+      await confirmMembershipChange(db, s, quote, provider);
+      return { status: "scheduled", changeId: quote.changeId } as const;
+    },
+    async beginCard(input: { version: string; consent: true }) {
+      const { a, s, provider } = await context();
+      check(
+        input.consent === true &&
+          input.version === version(a) &&
+          a.state &&
+          a.state.status !== "cancelled",
+      );
+      ready(a);
+      const actionId = crypto.randomUUID();
+      const { clientSecret, setupId } = await provider.startMembershipCard(
+        await cardRequest(db, a, actionId),
+      );
+      await db.transaction(async (tx) => {
+        const locked = await lockCustomer(tx, s, input.version, true);
+        ready(locked);
+        await tx
+          .insert(actions)
+          .values(
+            actionData(
+              a,
+              actionId,
+              { kind: "card", setupId: key(setupId) },
+              "created",
+            ),
+          );
+      });
+      return { actionId, clientSecret };
+    },
+    async finishCard(actionId: string) {
+      const { s, a, provider } = await context();
+      const action = await lookupAction(db, a, actionId);
+      check(action.action.kind === "card");
+      if (action.status === "applied") return getMembership(db, s);
+      if (action.status === "applying")
+        return applyAction(db, s, a, action, provider);
+      check(
+        action.status === "created" &&
+          version(a) === action.version &&
+          Date.now() - action.created_at.getTime() < 1800000,
+      );
+      await provider.verifyMembershipCard(
+        await cardRequest(db, a, actionId),
+        action.action.setupId,
+      );
+      const { reserved, row } = await db.transaction(async (tx) => {
+        const locked = await lockCustomer(tx, s, action.version, true);
+        const g = ready(locked);
+        const [reserved] = await tx
+          .update(accounts)
+          .set({ renewal_guard: { ...g, pendingAction: actionId } })
+          .where(eq(accounts.id, a.id))
+          .returning();
+        const [row] = await tx
+          .update(actions)
+          .set({ status: "applying" })
+          .where(and(eq(actions.id, actionId), eq(actions.status, "created")))
+          .returning();
+        check(reserved && row);
+        return { reserved, row };
+      });
+      return applyAction(db, s, reserved, row, provider);
+    },
+    cancellation,
+    async retryPending(actionId: string) {
+      const { s, a, provider } = await context();
+      return applyAction(
+        db,
+        s,
+        a,
+        await lookupAction(db, a, actionId),
+        provider,
+      );
+    },
+  };
+}
+
+/** Operator endpoint. Never accept an authorization callback from a customer. */
+export async function authorizeMembershipUpgrade(
+  db: CommerceDb,
+  s: MembershipScope,
+  changeId: string,
+  provider: MembershipPlanProvider,
+  auth: MembershipAuthorization,
+) {
+  const a = await load(db, s);
+  const row = await lookupAction(db, a, changeId);
+  check(
+    row.action.kind === "plan" &&
+      row.action.quote.kind === "upgrade" &&
+      row.status === "approved" &&
+      row.version === version(a) &&
+      row.action.quote.expiresAt > Date.now(),
+  );
+  return confirmMembershipChange(db, s, row.action.quote, provider, auth);
 }

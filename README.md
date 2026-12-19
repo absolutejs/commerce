@@ -729,3 +729,31 @@ await worker.stop();
 For a platform cron job, call runRenewalSweep(db, {ownerKey, resolve}) once per minute instead. Resolve the original installation and provider into the same trusted services as runMembershipRenewals. Set bounded request timeouts. A sweep prioritizes expired holds, then saves progress after each page. The two-minute database lease excludes competing sweeps and fences stale checkpoints. A crash can replay an unfinished page. Keep provider and credit operations idempotent. Manual runMembershipRenewals calls bypass the sweep lease.
 
 Monitor independently with auditRenewalWorker(db, ownerKey). Save only its aggregate return value and run `absolute doctor --commerce --evidence worker.json` within one minute using Doctor 0.44+. Missing progress for three minutes, expired leases, a sweep older than ten minutes, expired upgrade windows, overdue periods and unresolved reviews require investigation. A current upgrade window produces a warning. Worker health and auditMemberships cover separate concerns. Continue live provider reconciliation.
+
+## Membership self-service in beta.82
+
+Use Commerce Stripe beta.26 and apply the existing guarded renewal migrations. Create commerce_membership_actions with its primary key and account index from commerceDrizzleSchema. Older accounts need no invented consent. Restart all membership writers and workers on this version before accepting actions. Older writers cannot enforce a reserved customer action.
+
+```ts
+import {
+  createMembershipSelfService,
+  getMembershipUpgradeApproval,
+  authorizeMembershipUpgrade,
+} from "@absolutejs/commerce/drizzle";
+
+const account = createMembershipSelfService(db, {
+  identify: async () => verifiedMembershipScope(session),
+  resolve: resolveInstallationServices,
+  catalog: resolveAllowedTarget,
+});
+const summary = await account.summary();
+```
+
+The host supplies these three callbacks. Resolve ownerKey, installationId, verified customerId and current planId from the authenticated session and trusted records on every call. Authorize writes, enforce CSRF protection, validate and rate-limit requests, and require fresh authentication for sensitive actions. Keep the service on the server. Resolve the matching provider and Billing credit sink by installation. Resolve every allowed target from a trusted catalog including plan, provider price, direction, allowance and recurring maximum. Return safe error messages to clients. Keep private provider errors and action records server-side.
+
+- **Card replacement.** Use [Stripe Payment Element](https://github.com/absolutejs/commerce-adapters/tree/main/stripe#embedded-membership-cards-in-beta26). Call beginCard with the current version and explicit consent. Return the short-lived setup to the authenticated client with Cache-Control no-store. Finish using only the action ID within 30 minutes. The server retrieves the saved SetupIntent. A failed renewal can still accept a replacement card.
+- **Renewal limits.** Display the amount in minor units and currency. Pass the confirmed maximum, currency and summary.version to approveRenewal. Increases and decreases apply from the next unprocessed period. Existing blocked or reviewed invoices, plan transitions and currency changes require separate review. Keep the approval history for disputes.
+- **Plans.** Call previewPlan with a catalog plan ID. Present the full quote and separate recurring maximum. Pass the exact returned object to approvePlan after consent. A downgrade schedules the next renewal. An upgrade returns awaiting_operator. Display summary.awaitingOperator and allow withdrawUpgrade(changeId) until submission. A new approval supersedes previous pending approvals. A plan submission is not proof of payment.
+- **Operators.** On a separate privileged route, read getMembershipUpgradeApproval(db, scope) and call authorizeMembershipUpgrade(db, scope, changeId, services, operator) for that exact approved quote. Enforce the five-minute expiry from preview and the 24-hour lead time. Never construct operator credentials from customer input. Keep the renewal worker and signed event reconciliation active.
+- **Cancellation.** Inspect summary.cancellationReview before showing controls. For invoice, explain that a payment is unresolved. For plan_change, explain that a plan change is pending. For review or pending, route to support or refresh after processing. A null result permits a request subject to fresh verification. Use cancellation({ version, mode: "period_end" }) or mode "resume" before expiry. For immediate loss of access, present an explicit no-refund confirmation and require cancellation({ version, mode: "now", confirmNoRefund: true }). No refund or proration is issued. Verify the result before changing entitlements.
+- **Recovery.** Refresh summary after each mutation. For an interrupted card or cancellation write, retryPending(summary.pendingAction) resumes the exact reserved action. Investigate persistent failures privately. A pending action blocks conflicting collection until verified. Keep credit delivery idempotent and watch Doctor for reviews.

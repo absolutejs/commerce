@@ -1443,6 +1443,22 @@ export const commerceMemberships = pgTable("memberships", {
   subscription_id: varchar({ length: 255 }),
 });
 
+export const commerceMembershipActions = pgTable(
+  "commerce_membership_actions",
+  {
+    id: uuid().primaryKey(),
+    account_id: uuid().notNull(),
+    plan_id: text().notNull(),
+    version: text().notNull(),
+    created_at: timestamp({ withTimezone: true }).notNull().defaultNow(),
+    action: portableJsonb()
+      .$type<import("./membership").MembershipAction>()
+      .notNull(),
+    status: text().notNull(),
+  },
+  (t) => [index("membership_action_account").on(t.account_id, t.created_at)],
+);
+
 export const commerceRenewalWorkers = pgTable("commerce_renewal_workers", {
   owner_key: varchar({ length: 160 }).primaryKey(),
   token: uuid(),
@@ -1775,6 +1791,7 @@ export const commerceDrizzleSchema = {
   membershipCollections: commerceMembershipCollections,
   membershipChanges: commerceMembershipChanges,
   renewalWorkers: commerceRenewalWorkers,
+  membershipActions: commerceMembershipActions,
   membershipAccounts: commerceMembershipAccounts,
   membershipInvoices: commerceMembershipInvoices,
   groupOrders: commerceGroupOrders,
