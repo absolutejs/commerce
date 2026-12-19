@@ -587,3 +587,40 @@ const { active, creditPending } = await getMembership(db, scope);
 Authorize portal access only while active. Block period spending during creditPending and retry syncMembershipCredit with the same ledger. Omit allowance and applyCredit when credits are disabled. Paid periods grant once. Verified trials and fully discounted invoices grant time only. A failed renewal keeps access until paid-through plus optional graceMs (default zero, maximum 365 days). Grace never extends credits. A scheduled cancellation caps access at the verified cutoff. Immediate cancellation revokes remaining period funds. Reservations already made may settle. Purchased and promotional funds remain independent.
 
 Run auditMemberships(db, { ownerKey }, services) for read-only provider comparison and pending delivery checks. Follow next with after. Keep findings private. Export only evidence to Doctor. Review unassigned legacy rows separately.
+
+## Migrating plan changes in beta.78
+
+Before starting **any** membership reconciliation workers, add commerce_membership_changes with its primary key, lookup index and unique installation/reference index from commerceDrizzleSchema. Keep the existing accounts and invoice history. Upgrade the credit writer to Billing 0.22 and the Stripe adapter to beta.21 first. Stop old writers during rollout.
+
+Resolve scope from the authenticated customer and the installation. Resolve the target plan, provider price and full allowance from a server-owned catalog. Never let the browser specify credits, provider IDs, provider methods or tenant identity. Use the same installation-specific adapter for each step.
+
+```ts
+const quote = await previewMembershipChange(
+  db,
+  scope,
+  {
+    kind: "upgrade",
+    planId: "pro",
+    priceId: catalog.pro.priceId,
+    allowance: 151,
+  },
+  stripe,
+);
+// Show planId, amount in minor units, currency, effectiveAt and expiresAt.
+// In a separate authenticated confirmation handler, accept the approved quote.
+const reference = await confirmMembershipChange(db, scope, quote, stripe);
+// After provider settlement, on a signed event or explicit fresh reconciliation
+const result = await reconcileMembership(db, scope, {
+  readSubscription: stripe.readSubscription,
+  applyCredit: (id, command) =>
+    ledger.execute(command.membershipId, id, command),
+});
+```
+
+Quotes expire after five minutes or at the current period end, whichever comes first. Use the original changeId on retries. Stripe rechecks the upgrade preview at the same timestamp. It can still change between API calls. Serialize other changes to this subscription. A reference confirms submission only. Route signed events to reconcileMembershipEvent. Read result.planId for the verified plan and update subsequent scope lookups. The account ID stays fixed. Persist the account ID for recovery if credit delivery fails after the switch. Retry syncMembershipCredit using the new scope. Block period spending while creditPending.
+
+A paid upgrade requires the exact new invoice, price pair, approved amount, currency, period and effective time. Unused balances, reservations and spending stay on the ledger. The increase equals the difference between full allowances multiplied by the remaining fraction of the period, rounded down. For example, a change from 100 to 151 halfway through adds 25. The next renewal uses 151.
+
+For a downgrade pass kind "downgrade" with the lower recurring price and allowance. Display its next base charge and effective boundary. The current plan remains in force through the paid period. A failed renewal keeps existing grace without new credits. Only a verified paid renewal for the scheduled price, amount and schedule switches access. Mixed items, tax adjustments, discounts, nonmatching intervals and conflicting schedules require review.
+
+If the provider response is lost, use reviewMembershipChange(db, scope, changeId, { ...stripe, applyCredit }) to inspect the live invoice or schedule without submitting again. Only an expired proposal with verified absence of a pending change can be withdrawn this way. Review an unfinished schedule in Stripe before releasing it. Use auditMemberships and Doctor 0.43 for redacted conflicts including uncertain submissions, overdue switches and pending credit delivery. Retain private history and clean up unused expired quotes according to your retention policy.

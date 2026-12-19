@@ -36,6 +36,7 @@ async function setup(
     schema.commerceStorefrontCaseEscalations,
     schema.commerceStorefrontCaseEvents,
     schema.commerceMemberships,
+    schema.commerceMembershipChanges,
     schema.commerceMembershipAccounts,
     schema.commerceMembershipInvoices,
     schema.commerceLoyalty,
@@ -717,6 +718,7 @@ if (process.env.COMMERCE_TEST_PG_SOCKET)
     discountScenario,
     giftScenario,
     loyaltyScenario,
+    planScenario,
     membershipScenario,
     disputeScenario,
   ])
@@ -2563,4 +2565,229 @@ async function membershipScenario({
   proof = renewed;
   await expect(run()).rejects.toThrow();
   expect((await schema.getMembership(db, s)).active).toBe(false);
+}
+
+test(
+  "paid upgrades and scheduled downgrades",
+  () => fixture(planScenario),
+  30000,
+);
+async function planScenario({
+  db,
+  ownerKey,
+  installationId,
+}: Awaited<ReturnType<typeof setup>>) {
+  const { setSystemTime } = await import("bun:test");
+  const now = Math.floor(Date.now() / 1000) * 1000;
+  setSystemTime(new Date(now));
+  try {
+    const scope = {
+      ownerKey,
+      installationId,
+      customerId: "user",
+      planId: "basic",
+    };
+    const remote = {
+      subscriptionId: "sub_one",
+      providerCustomerId: "cus_one",
+      priceId: "price_basic",
+    };
+    const id = await schema.bindMembership(db, {
+      ...scope,
+      ...remote,
+      provider: "stripe",
+      graceMs: 60000,
+      allowance: 100,
+    });
+    const old = {
+      ...remote,
+      start: now - 60000,
+      end: now + 60000,
+      status: "paid" as const,
+      cancelAt: null,
+      invoiceId: "initial",
+    };
+    let proof: schema.MembershipProof = old;
+    const credits = new Map<string, schema.MembershipCredit>();
+    const services = {
+      readSubscription: async () => proof,
+      applyCredit: async (key: string, c: schema.MembershipCredit) => {
+        credits.set(key, c);
+      },
+    };
+    const provider = {
+      previewPlanChange: async () => ({ amount: 500, currency: "usd" }),
+      submitPlanChange: async (r: schema.MembershipChangeRequest) => ({
+        reference: r.kind === "upgrade" ? "upgrade" : "sched_one",
+      }),
+    };
+    await schema.reconcileMembership(db, scope, services);
+    const target = {
+      kind: "upgrade" as const,
+      planId: "pro",
+      priceId: "price_pro",
+      allowance: 151,
+    };
+    const quote = await schema.previewMembershipChange(
+      db,
+      scope,
+      target,
+      provider,
+    );
+    const other = await schema.previewMembershipChange(
+      db,
+      scope,
+      target,
+      provider,
+    );
+    await expect(
+      schema.confirmMembershipChange(
+        db,
+        scope,
+        { ...quote, amount: 499 },
+        provider,
+      ),
+    ).rejects.toThrow();
+    await expect(
+      schema.confirmMembershipChange(db, scope, quote, {
+        ...provider,
+        submitPlanChange: async () => {
+          throw Error("timeout");
+        },
+      }),
+    ).rejects.toThrow();
+    expect(
+      (await schema.auditMemberships(db, { ownerKey }, services)).evidence
+        .conflicts,
+    ).toBe(1);
+    await expect(
+      schema.confirmMembershipChange(db, scope, other, provider),
+    ).rejects.toThrow();
+    await Promise.all(
+      Array.from({ length: 8 }, () =>
+        schema.confirmMembershipChange(db, scope, quote, provider),
+      ),
+    );
+    expect(credits.size).toBe(1);
+    const pro = { ...scope, planId: "pro" };
+    const upgrade = {
+      ...old,
+      priceId: "price_pro",
+      invoiceId: "upgrade",
+      proration: {
+        amount: 500,
+        currency: "usd",
+        oldPriceId: remote.priceId,
+        effectiveAt: now,
+      },
+    };
+    proof = { ...upgrade, proration: { ...upgrade.proration, amount: 400 } };
+    await expect(
+      schema.reconcileMembership(db, scope, services),
+    ).rejects.toThrow();
+    proof = upgrade;
+    expect((await schema.reconcileMembership(db, scope, services)).planId).toBe(
+      "pro",
+    );
+    await expect(schema.getMembership(db, scope)).rejects.toThrow();
+    await schema.reconcileMembership(db, pro, services);
+    expect([...credits.values()].at(-1)).toMatchObject({
+      membershipId: id,
+      allowance: 125,
+      increasedFrom: 100,
+    });
+    expect(credits.size).toBe(2);
+    const down = await schema.previewMembershipChange(
+      db,
+      pro,
+      {
+        kind: "downgrade",
+        priceId: remote.priceId,
+        planId: "basic",
+        allowance: 100,
+      },
+      provider,
+    );
+    await expect(
+      schema.confirmMembershipChange(db, pro, down, {
+        ...provider,
+        submitPlanChange: async () => {
+          throw Error("lost acknowledgement");
+        },
+      }),
+    ).rejects.toThrow();
+    expect(
+      (
+        await schema.reviewMembershipChange(db, pro, down.changeId, {
+          ...services,
+          inspectPlanChange: async () => ({ reference: "sched_one" }),
+        })
+      ).planId,
+    ).toBe("pro");
+    const renewed = {
+      ...old,
+      invoiceId: "renew",
+      scheduleId: "sched_one",
+      renewal: { amount: 500, currency: "usd" },
+      start: old.end,
+      end: old.end + 120000,
+    };
+    proof = renewed;
+    await expect(
+      schema.reconcileMembership(db, pro, services),
+    ).rejects.toThrow();
+    setSystemTime(new Date(old.end + 1));
+    proof = { ...remote, cancelAt: null, status: "failed" };
+    expect(await schema.reconcileMembership(db, pro, services)).toMatchObject({
+      active: true,
+      planId: "pro",
+      through: old.end + 60000,
+    });
+    expect(credits.size).toBe(2);
+    proof = { ...renewed, scheduleId: "other" };
+    await expect(
+      schema.reconcileMembership(db, pro, services),
+    ).rejects.toThrow();
+    proof = renewed;
+    expect(await schema.reconcileMembership(db, pro, services)).toMatchObject({
+      active: true,
+      planId: "basic",
+    });
+    expect([...credits.values()].at(-1)).toMatchObject({
+      membershipId: id,
+      allowance: 100,
+    });
+    expect(credits.size).toBe(3);
+    const abandoned = await schema.previewMembershipChange(
+      db,
+      scope,
+      target,
+      provider,
+    );
+    await expect(
+      schema.confirmMembershipChange(db, scope, abandoned, {
+        ...provider,
+        submitPlanChange: async () => {
+          throw Error("changed preview");
+        },
+      }),
+    ).rejects.toThrow();
+    const absent = {
+      ...services,
+      inspectPlanChange: async () => ({ reference: null }),
+    };
+    await expect(
+      schema.reviewMembershipChange(db, scope, abandoned.changeId, absent),
+    ).rejects.toThrow();
+    setSystemTime(new Date(abandoned.expiresAt));
+    await schema.reviewMembershipChange(db, scope, abandoned.changeId, absent);
+    await expect(
+      schema.confirmMembershipChange(db, scope, abandoned, provider),
+    ).rejects.toThrow();
+    await expect(
+      schema.confirmMembershipChange(db, scope, other, provider),
+    ).rejects.toThrow();
+  } finally {
+    setSystemTime();
+  }
 }

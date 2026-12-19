@@ -1476,6 +1476,26 @@ export const commerceMembershipAccounts = pgTable(
     uniqueIndex("membership_assignment").on(t.legacy_email),
   ],
 );
+export const commerceMembershipChanges = pgTable(
+  "commerce_membership_changes",
+  {
+    id: uuid().primaryKey(),
+    account_id: uuid().notNull(),
+    installation_id: uuid().notNull(),
+    status: text().notNull(),
+    reference: text(),
+    proposal: portableJsonb()
+      .$type<import("./membership").MembershipProposal>()
+      .notNull(),
+  },
+  (t) => [
+    index("membership_change_account").on(t.account_id, t.status),
+    uniqueIndex("membership_change_reference").on(
+      t.installation_id,
+      t.reference,
+    ),
+  ],
+);
 export const commerceMembershipInvoices = pgTable(
   "commerce_membership_invoices",
   {
@@ -1701,6 +1721,7 @@ export const commerceDrizzleSchema = {
   giftContributions: commerceGiftContributions,
   giftPools: commerceGiftPools,
   memberships: commerceMemberships,
+  membershipChanges: commerceMembershipChanges,
   membershipAccounts: commerceMembershipAccounts,
   membershipInvoices: commerceMembershipInvoices,
   groupOrders: commerceGroupOrders,

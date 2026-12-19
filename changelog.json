@@ -7,6 +7,28 @@
 				{
 					"kind": "breaking",
 					"migration": {
+						"instruction": "Install commerce_membership_changes before reconciling and upgrade Billing and Stripe per README",
+						"manual": true
+					},
+					"summary": "Verify plan changes and prorate allowance increases after paid upgrades",
+					"symbols": [
+						"commerceDrizzleSchema",
+						"MembershipProof",
+						"MembershipCredit",
+						"MembershipState",
+						"reconcileMembership",
+						"reconcileMembershipEvent"
+					]
+				}
+			],
+			"date": "2026-12-19",
+			"version": "0.40.1-beta.78"
+		},
+		{
+			"changes": [
+				{
+					"kind": "breaking",
+					"migration": {
 						"instruction": "Migrate memberships explicitly using bindMembership and reconcileMembership per README before enabling scoped access",
 						"manual": true
 					},
