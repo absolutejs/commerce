@@ -134,9 +134,9 @@ export async function ensureLoyalty(
         referral_code: own,
         referrer_id: ref?.id,
       })
-      .onConflictDoNothing({
-        target: [accounts.owner_key, accounts.currency, accounts.customer_id],
-      })
+      // Concurrent retries can encounter either unique index first.
+      // Resolve only by verified customer below, never by referral code.
+      .onConflictDoNothing()
       .returning();
     if (created) {
       await post(tx, created, "opening", 0);

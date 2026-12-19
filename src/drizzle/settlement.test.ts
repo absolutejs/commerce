@@ -1341,10 +1341,18 @@ async function giftScenario({
   await expect(
     enroll({ ...buyer, ownerKey: "elsewhere" }, "buyer", "parent"),
   ).rejects.toThrow();
-  await Promise.all([
-    enroll(buyer, "buyer", "parent"),
-    enroll(buyer, "buyer", "PARENT"),
-  ]);
+  const registrations = await Promise.all(
+    Array.from({ length: 8 }, (_, i) =>
+      enroll(buyer, "buyer", i % 2 ? "parent" : "PARENT"),
+    ),
+  );
+  expect(new Set(registrations.map((a) => a.id)).size).toBe(1);
+  await expect(
+    enroll({ ...buyer, customerId: "impostor" }, "buyer"),
+  ).rejects.toThrow();
+  expect(
+    await schema.getLoyalty(db, { ...buyer, customerId: "impostor" }),
+  ).toBeNull();
   await expect(enroll(parent, "parent", "buyer")).rejects.toThrow();
   const account = { ownerKey, currency: "USD", code: "PRIVATE-GIFT" };
   const {

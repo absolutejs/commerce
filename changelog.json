@@ -5,6 +5,19 @@
 		{
 			"changes": [
 				{
+					"kind": "fixed",
+					"summary": "Resolve simultaneous loyalty enrollment by verified customer even when the referral code index conflicts first.",
+					"symbols": [
+						"ensureLoyalty"
+					]
+				}
+			],
+			"date": "2026-12-19",
+			"version": "0.40.1-beta.74"
+		},
+		{
+			"changes": [
+				{
 					"kind": "changed",
 					"summary": "Apply snapshotted loyalty rates on settlement and reverse rewards on confirmed refunds.",
 					"symbols": [
