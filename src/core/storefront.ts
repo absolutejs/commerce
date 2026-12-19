@@ -47,6 +47,16 @@ export type ResolvedStorefrontCartLine = {
 };
 
 export type StorefrontCartQuote = {
+  /** Original lines and subtotal remain gross. Charge the discounted total. */
+  discount?: {
+    code: string;
+    campaignId: string;
+    holdExpiresAt: number;
+    percentOff: number | null;
+    amountOff: number | null;
+    discountCents: number;
+    totalCents: number;
+  };
   /** Server-resolved demand for locally counted variants. */
   inventory?: { variantId: string; quantity: number }[];
   catalogId: string;
@@ -57,6 +67,8 @@ export type StorefrontCartQuote = {
 };
 
 export type StorefrontCartErrorCode =
+  | "discount_unavailable"
+  | "discount_hold_expired"
   | "cart_empty"
   | "cart_too_large"
   | "customization_invalid"
@@ -281,6 +293,12 @@ export const createStorefrontCheckout = async (options: {
   storefront: PublishedStorefront;
   successUrl: string;
 }): Promise<{ checkout: CheckoutResult; quote: StorefrontCartQuote }> => {
+  if (
+    "discountCode" in options ||
+    "discountCodes" in options ||
+    "couponId" in options
+  )
+    throw new StorefrontCartError("discount_unavailable");
   const quote = resolveStorefrontCart(options.storefront, options.input);
   if (quote.inventory?.length)
     throw new StorefrontCartError("inventory_reservation_required");

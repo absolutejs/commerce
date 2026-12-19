@@ -72,6 +72,45 @@ webhooks are verified before persistence, deduplicated by provider event id,
 and transactionally record payment after checking the tenant, installation,
 session, amount, and currency. Only allocated orders enter fulfillment.
 
+### Migrating discounts in beta.71
+
+Use `createStorefrontPaymentService().checkout({ ...checkout, discountCode: "SAVE" })`.
+The server resolves one exact, case-sensitive code. Omit the field for ordinary
+checkout. Do not pass an array, a provider coupon or a second code. The
+standalone checkout helper cannot reserve a redemption and rejects these fields.
+
+1. Apply the Drizzle migration for `commerceDiscounts` (nullable `owner_key`,
+   nullable `currency` and generated `campaign_id`) and
+   `commerceDiscountRedemptions` with its capacity index. Update payment,
+   reconciliation and refund workers together before enabling codes.
+2. Assign existing codes to the owning catalog merchant and an uppercase
+   three-letter currency. Preserve `used_count`. Unassigned codes remain
+   ineligible. Codes retain their global primary key. Retire old direct
+   counter writers before routing traffic through durable checkout.
+3. Set exactly one positive integer benefit, either `amount_off` in minor units
+   or `percent_off` up to 100. The public helpers now reject invalid benefits,
+   malformed counters and expiry at the current instant. Invalid arithmetic
+   inputs throw. A null cap permits unlimited redemptions.
+
+The hold ends at the earlier of code expiry and the checkout hold deadline
+(`inventoryHoldMs`, 30 minutes by default). A verified payment failure releases
+the unpaid hold. Reuse the same checkout key for a lost response and reconcile
+an expired session before opening another. The quote keeps gross lines and
+subtotal. Its `discount` records the benefit, savings, hold expiry in epoch
+milliseconds and `totalCents` due. Commerce sends net unit prices, splitting
+a line between adjacent prices when needed to preserve exact cents. Verify
+your gateway accepts the resulting line count and any zero-priced items.
+
+A paid checkout consumes one use even if inventory must be reviewed or the
+order is later refunded. If a delayed payment cannot claim the same offer,
+the paid order enters `discount_review` with no fulfillment job or stock debit.
+Check the payment, campaign and capacity before an authorized reconciliation
+`recover` with the normal owner, installation, checkout intent, operator and
+expected provider reference plus `expectedDiscountOrderId: order.id`. Recheck
+the outcome. Stock shortages can still require a separate inventory review.
+Alternatively, request cancellation and run the refund worker. Never reset
+counters to force a checkout through.
+
 ### Migrating counted stock in beta.70
 
 Before switching workers, stop new checkouts and reconcile or expire outstanding

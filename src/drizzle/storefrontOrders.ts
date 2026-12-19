@@ -22,6 +22,7 @@ export type StorefrontOrderEventKind =
   | "fulfillment_failed"
   | "fulfillment_submitted"
   | "payment_confirmed"
+  | "discount_redeemed_after_review"
   | "inventory_released_for_fulfillment"
   | "returned_refunded"
   | "shipped";
@@ -588,7 +589,9 @@ export const createStorefrontOrderService = (options: {
         const order = await orderFor(input.ownerKey, input.orderId, tx);
         if (["cancelled_refunded", "fulfilled"].includes(order.status))
           throw new StorefrontOrderError("cancellation_not_allowed");
-        const held = order.status === "inventory_review";
+        const held =
+          order.status === "inventory_review" ||
+          order.status === "discount_review";
         if (
           held &&
           (

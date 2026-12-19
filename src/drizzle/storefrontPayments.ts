@@ -1,3 +1,10 @@
+import {
+  reserveDiscount,
+  releaseDiscount,
+  redeemDiscount,
+  checkDiscountHold,
+} from "./storefrontDiscounts";
+import { StorefrontCartError } from "../core/storefront";
 import { checkoutQuote } from "../core/checkoutQuote";
 import {
   activeHold,
@@ -178,6 +185,23 @@ async function queuePaidOrder(
     },
   });
 }
+const payable = (intent: Intent) =>
+  intent.quote.discount?.totalCents ?? intent.quote.subtotalCents;
+
+async function allocatePayment(
+  tx: CommerceDb,
+  intent: Intent,
+  now: () => Date,
+) {
+  if (!(await redeemDiscount(tx, intent, now))) {
+    await releaseInventory(tx, intent);
+    return "discount_review" as const;
+  }
+  return (await settleInventory(tx, intent, now))
+    ? ("paid" as const)
+    : ("inventory_review" as const);
+}
+
 const recordPaidOrder = async (
   transaction: CommerceDb,
   intent: typeof commerceCheckoutIntents.$inferSelect,
@@ -192,12 +216,12 @@ const recordPaidOrder = async (
   now: () => Date,
   recovery?: { source: "reconciliation"; operatorId: string; provider: string },
 ) => {
-  const allocated = await settleInventory(transaction, intent, now);
+  const status = await allocatePayment(transaction, intent, now);
   const [order] = await transaction
     .insert(commerceStorefrontOrders)
     .values({
       access_token_hash: intent.access_token_hash,
-      amount_cents: intent.quote.subtotalCents,
+      amount_cents: payable(intent),
       catalog_id: intent.catalog_id,
       currency: intent.quote.currency,
       customer_email: session.customerEmail,
@@ -209,19 +233,24 @@ const recordPaidOrder = async (
       provider_session_id: session.id,
       provider_payment_id: session.paymentReferenceId ?? null,
       shipping: session.shippingAddress,
-      status: allocated ? "paid" : "inventory_review",
+      status,
     })
     .onConflictDoNothing()
     .returning();
   if (!order) throw new StorefrontPaymentError("checkout_identity_conflict");
-  if (allocated) await queuePaidOrder(transaction, intent, order);
+  if (status === "paid") await queuePaidOrder(transaction, intent, order);
   await emitStorefrontOrderEvent(transaction, {
     kind: "payment_confirmed",
     orderId: order.id,
     ownerKey: order.owner_key,
-    payload: allocated ? recovery : { ...recovery, inventoryReview: true },
+    payload:
+      status === "paid"
+        ? recovery
+        : status === "inventory_review"
+          ? { ...recovery, inventoryReview: true }
+          : { ...recovery, discountReview: true },
   });
-  return allocated;
+  return status;
 };
 export const createStorefrontPaymentService = (options: {
   credentialAvailable: (ownerKey: string, alias: string) => Promise<boolean>;
@@ -382,7 +411,7 @@ export const createStorefrontPaymentService = (options: {
         throw new StorefrontPaymentError("checkout_provider_mismatch");
       if (
         complete &&
-        (event.session.amountTotalCents !== intent.quote.subtotalCents ||
+        (event.session.amountTotalCents !== payable(intent) ||
           event.session.currency?.toUpperCase() !==
             intent.quote.currency.toUpperCase())
       )
@@ -408,8 +437,10 @@ export const createStorefrontPaymentService = (options: {
         .update(commerceCheckoutIntents)
         .set({ status, updated_at: new Date() })
         .where(eq(commerceCheckoutIntents.id, intent.id));
-      if (!complete) await releaseInventory(transaction, intent);
-      else await recordPaidOrder(transaction, intent, event.session, now);
+      if (!complete) {
+        await releaseDiscount(transaction, intent, now());
+        await releaseInventory(transaction, intent);
+      } else await recordPaidOrder(transaction, intent, event.session, now);
       return { duplicate: false, status };
     });
   };
@@ -1014,6 +1045,7 @@ export const createStorefrontPaymentService = (options: {
       return acknowledged;
     },
     checkout: async (input: {
+      discountCode?: string;
       cancelUrl: string;
       idempotencyKey: string;
       installationId: string;
@@ -1027,7 +1059,21 @@ export const createStorefrontPaymentService = (options: {
         input.ownerKey,
         input.installationId,
       );
+      const { discountCode } = input;
+      if (
+        "discountCodes" in input ||
+        "couponId" in input ||
+        (discountCode !== undefined &&
+          (!input.ownerKey.trim() ||
+            typeof discountCode !== "string" ||
+            !discountCode.trim() ||
+            discountCode !== discountCode.trim() ||
+            discountCode.length > 60 ||
+            discountCode.includes("\0")))
+      )
+        throw new StorefrontCartError("discount_unavailable");
       const requestDigest = storefrontCheckoutRequestDigest({
+        ...(discountCode === undefined ? {} : { discountCode }),
         catalogId: input.storefront.catalog.id,
         lines: input.lines,
       });
@@ -1056,7 +1102,7 @@ export const createStorefrontPaymentService = (options: {
         if (!current) {
           const quote = resolveStorefrontCart(input.storefront, input.lines);
           if (
-            quote.inventory?.length &&
+            (quote.inventory?.length || discountCode !== undefined) &&
             input.storefront.catalog.ownerKey !== input.ownerKey
           )
             throw new StorefrontPaymentError("checkout_identity_conflict");
@@ -1075,13 +1121,20 @@ export const createStorefrontPaymentService = (options: {
             .onConflictDoNothing()
             .returning();
           if (created) {
-            await reserveInventory(tx, created, now, holdMs);
-            return created;
+            const priced =
+              discountCode === undefined
+                ? created
+                : await reserveDiscount(tx, created, discountCode, now, holdMs);
+            await reserveInventory(tx, priced, now, holdMs);
+            if (priced.quote.discount)
+              await checkDiscountHold(tx, priced, now());
+            return priced;
           }
           current = await lookup();
         }
         if (!current) throw new StorefrontPaymentError("checkout_not_found");
         if (
+          current.quote.discount?.code !== discountCode ||
           current.installation_id !== installed.id ||
           current.request_digest !== requestDigest ||
           current.access_token_hash !== accessTokenHash
@@ -1092,6 +1145,8 @@ export const createStorefrontPaymentService = (options: {
           !(await activeHold(tx, current, now()))
         )
           throw new StorefrontPaymentError("inventory_hold_expired");
+        if (current.status !== "paid" && current.quote.discount)
+          await checkDiscountHold(tx, current, now());
         return current;
       });
       if (intent.checkout_result)
@@ -1127,6 +1182,8 @@ export const createStorefrontPaymentService = (options: {
             ),
           );
 
+        if (intent.quote.discount)
+          await checkDiscountHold(options.db, intent, now());
         if (!(await activeHold(options.db, intent, now())))
           throw new StorefrontPaymentError("inventory_hold_expired");
         return { ...result, checkoutIntentId: intent.id };
@@ -1664,6 +1721,7 @@ type Scope = { ownerKey: string; installationId: string };
 type Target = Scope & { checkoutIntentId: string };
 type Intent = typeof commerceCheckoutIntents.$inferSelect;
 type Recovery = {
+  expectedDiscountOrderId?: string;
   expectedInventoryOrderId?: string;
   operatorId: string;
   expectedReference: string;
@@ -1677,6 +1735,7 @@ type Finding =
   | "reversed"
   | "missing_order"
   | "missing_job"
+  | "discount_review"
   | "inventory_review"
   | "duplicate_risk"
   | "conflict"
@@ -1801,7 +1860,7 @@ export const createStorefrontPaymentReconciliation = (options: {
         Date.now() - started > 60_000
       )
         return "conflict";
-      const amount = intent.quote.subtotalCents,
+      const amount = payable(intent),
         currency = intent.quote.currency.toUpperCase();
       if (
         !Number.isSafeInteger(amount) ||
@@ -1826,6 +1885,11 @@ export const createStorefrontPaymentReconciliation = (options: {
         .limit(2);
       const orders = await (action ? orderQuery.for("update") : orderQuery);
       const [order] = orders;
+      if (
+        action?.expectedDiscountOrderId !== undefined &&
+        order?.id !== action.expectedDiscountOrderId
+      )
+        return "conflict";
       if (
         action?.expectedInventoryOrderId !== undefined &&
         order?.id !== action.expectedInventoryOrderId
@@ -1871,29 +1935,46 @@ export const createStorefrontPaymentReconciliation = (options: {
           .from(commerceStorefrontFulfillmentJobs)
           .where(eq(commerceStorefrontFulfillmentJobs.order_id, order.id))
           .limit(2);
-        if (order.status === "inventory_review") {
-          if (jobs.length || !intent.quote.inventory?.length) return "conflict";
-          if (!action?.expectedInventoryOrderId) return "inventory_review";
+        if (
+          order.status === "discount_review" ||
+          order.status === "inventory_review"
+        ) {
+          const discount = order.status === "discount_review";
           if (
-            !(await settleInventory(
-              tx,
-              intent,
-              options.now ?? (() => new Date()),
-            ))
+            jobs.length ||
+            (discount
+              ? !intent.quote.discount
+              : !intent.quote.inventory?.length)
           )
-            return "inventory_review";
+            return "conflict";
+          if (
+            !action ||
+            !(discount
+              ? action?.expectedDiscountOrderId
+              : action?.expectedInventoryOrderId)
+          )
+            return order.status;
+          const now = options.now ?? (() => new Date());
+          const status = discount
+            ? await allocatePayment(tx, intent, now)
+            : (await settleInventory(tx, intent, now))
+              ? "paid"
+              : "inventory_review";
+          if (status === order.status) return status;
           await tx
             .update(commerceStorefrontOrders)
-            .set({ status: "paid", updated_at: new Date() })
+            .set({ status, updated_at: now() })
             .where(eq(commerceStorefrontOrders.id, order.id));
-          await queuePaidOrder(tx, intent, order);
+          if (status === "paid") await queuePaidOrder(tx, intent, order);
           await emitStorefrontOrderEvent(tx, {
-            kind: "inventory_released_for_fulfillment",
+            kind: discount
+              ? "discount_redeemed_after_review"
+              : "inventory_released_for_fulfillment",
             orderId: order.id,
             ownerKey: order.owner_key,
-            payload: { operatorId: action.operatorId, provider },
+            payload: { operatorId: action.operatorId, provider, status },
           });
-          return "recovered";
+          return status === "paid" ? "recovered" : status;
         }
         if (!jobs.length) return "missing_job";
         if (
@@ -1942,13 +2023,16 @@ export const createStorefrontPaymentReconciliation = (options: {
         options.now ?? (() => new Date()),
         { source: "reconciliation", operatorId: action.operatorId, provider },
       );
-      return allocated ? "recovered" : "inventory_review";
+      return allocated === "paid" ? "recovered" : allocated;
     });
   };
   return {
     inspect: (input: Target) => evaluate(input),
     async recover(input: Target & Recovery) {
       if (
+        (input.expectedDiscountOrderId !== undefined &&
+          (input.expectedInventoryOrderId !== undefined ||
+            !input.expectedDiscountOrderId?.trim())) ||
         options.allowRecovery !== true ||
         !input.operatorId?.trim() ||
         input.operatorId.length > 160 ||
@@ -1960,6 +2044,7 @@ export const createStorefrontPaymentReconciliation = (options: {
       return evaluate(input, {
         operatorId: input.operatorId,
         expectedReference: input.expectedReference,
+        expectedDiscountOrderId: input.expectedDiscountOrderId,
         expectedInventoryOrderId: input.expectedInventoryOrderId,
       });
     },

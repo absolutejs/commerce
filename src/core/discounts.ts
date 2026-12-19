@@ -1,4 +1,4 @@
-// Discount-code engine. A code carries exactly one of percentOff (0–100) or
+// Discount-code engine. A code carries exactly one of percentOff (1–100) or
 // amountOff (minor units / cents). Validity is active + not expired + under cap.
 
 export type Discount = {
@@ -13,28 +13,52 @@ export type Discount = {
   expiresAt: number | null;
 };
 
+function validBenefit(discount: Discount) {
+  if (discount.percentOff === null)
+    return Number.isSafeInteger(discount.amountOff) && discount.amountOff! > 0;
+  return (
+    discount.amountOff === null &&
+    Number.isSafeInteger(discount.percentOff) &&
+    discount.percentOff > 0 &&
+    discount.percentOff <= 100
+  );
+}
+
 /** Whether a code can be redeemed right now. */
 export const isDiscountValid = (
   discount: Discount | null | undefined,
-  now = 0,
-) => {
-  if (!discount || !discount.active) return false;
-  const at = now || nowMs();
-  if (discount.expiresAt !== null && discount.expiresAt < at) return false;
-  if (discount.maxUses !== null && discount.usedCount >= discount.maxUses)
-    return false;
+  now = Date.now(),
+) =>
+  Boolean(
+    discount &&
+    discount.active === true &&
+    typeof discount.code === "string" &&
+    discount.code.trim() &&
+    validBenefit(discount) &&
+    Number.isSafeInteger(now) &&
+    (discount.expiresAt === null ||
+      (Number.isSafeInteger(discount.expiresAt) && now < discount.expiresAt)) &&
+    Number.isSafeInteger(discount.usedCount) &&
+    discount.usedCount >= 0 &&
+    (discount.maxUses === null ||
+      (Number.isSafeInteger(discount.maxUses) &&
+        discount.usedCount < discount.maxUses)),
+  );
 
-  return true;
-};
-
-/** The amount a code takes off a subtotal, in minor units (cents). */
+/** Round once on the whole cart, including when multiplication exceeds 2^53. */
 export const discountAmountCents = (
   discount: Discount,
   subtotalCents: number,
-) =>
-  discount.percentOff !== null
-    ? Math.round((subtotalCents * discount.percentOff) / 100)
-    : Math.min(subtotalCents, discount.amountOff ?? 0);
-
-// Date.now is wrapped so it's the single impurity (and easy to stub in tests).
-const nowMs = () => Date.now();
+) => {
+  if (
+    !validBenefit(discount) ||
+    !Number.isSafeInteger(subtotalCents) ||
+    subtotalCents < 0
+  )
+    throw new RangeError("Invalid discount or subtotal");
+  return discount.percentOff === null
+    ? Math.min(subtotalCents, discount.amountOff!)
+    : Number(
+        (BigInt(subtotalCents) * BigInt(discount.percentOff) + 50n) / 100n,
+      );
+};

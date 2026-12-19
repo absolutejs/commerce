@@ -78,7 +78,12 @@ export async function reserveInventory(
     .where(
       and(inArray(holds.variant_id, ids), lte(holds.expires_at, timestamp)),
     );
-  const expires_at = new Date(timestamp.getTime() + holdMs);
+  const expires_at = new Date(
+    Math.min(
+      timestamp.getTime() + holdMs,
+      intent.quote.discount?.holdExpiresAt ?? Infinity,
+    ),
+  );
   await db.insert(holds).values(
     intent.quote.inventory.map((line) => ({
       intent_id: intent.id,

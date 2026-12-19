@@ -5,6 +5,51 @@
 		{
 			"changes": [
 				{
+					"kind": "changed",
+					"summary": "Assign existing codes to a merchant and currency before durable redemption.",
+					"symbols": [
+						"commerceDiscounts",
+						"commerceDrizzleSchema"
+					]
+				},
+				{
+					"kind": "changed",
+					"summary": "Charge one verified discount, serialize redemptions and review late payments before fulfillment. Keep consumed uses counted after refund.",
+					"symbols": [
+						"StorefrontCartQuote",
+						"StorefrontCartErrorCode",
+						"createStorefrontCheckout",
+						"createStorefrontPaymentService",
+						"StorefrontPaymentService",
+						"createStorefrontPaymentReconciliation",
+						"StorefrontOrderEventKind",
+						"createStorefrontOrderService",
+						"createStorefrontAftercareEvidenceService",
+						"createStorefrontAftercareService"
+					]
+				},
+				{
+					"kind": "added",
+					"summary": "Record one capacity hold or consumption per checkout intent. Apply the Drizzle migration before rollout.",
+					"symbols": [
+						"commerceDiscountRedemptions"
+					]
+				},
+				{
+					"kind": "changed",
+					"summary": "Reject ambiguous benefits and invalid counters, enforce exclusive expiry and round exact minor units.",
+					"symbols": [
+						"isDiscountValid",
+						"discountAmountCents"
+					]
+				}
+			],
+			"date": "2026-12-19",
+			"version": "0.40.1-beta.71"
+		},
+		{
+			"changes": [
+				{
 					"kind": "added",
 					"summary": "Add indexed, expiring checkout holds. Apply the Drizzle schema migration before upgrading workers.",
 					"symbols": [

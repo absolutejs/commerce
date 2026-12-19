@@ -1183,6 +1183,10 @@ export const commerceInvoices = pgTable("invoices", {
 
 // Discount codes. Exactly one of percent_off / amount_off (cents) is set.
 export const commerceDiscounts = pgTable("discounts", {
+  // Existing codes are ineligible until explicitly assigned.
+  owner_key: varchar({ length: 160 }),
+  currency: varchar({ length: 3 }),
+  campaign_id: uuid().defaultRandom().notNull(),
   active: boolean().notNull().default(true),
   amount_off: integer(),
   code: varchar({ length: 60 }).primaryKey(),
@@ -1192,6 +1196,28 @@ export const commerceDiscounts = pgTable("discounts", {
   percent_off: integer(),
   used_count: integer().notNull().default(0),
 });
+
+// One redemption per intent. A consumed row survives refunds.
+export const commerceDiscountRedemptions = pgTable(
+  "commerce_discount_redemptions",
+  {
+    intent_id: uuid()
+      .primaryKey()
+      .references(() => commerceCheckoutIntents.id),
+    campaign_id: uuid().notNull(),
+    code: varchar({ length: 60 }).notNull(),
+    owner_key: varchar({ length: 160 }).notNull(),
+    discount_cents: integer().notNull(),
+    currency: varchar({ length: 3 }).notNull(),
+    expires_at: timestamp({ withTimezone: true }).notNull(),
+    redeemed_at: timestamp({ withTimezone: true }),
+  },
+  (table) => [
+    index("commerce_discount_redemptions_capacity_idx")
+      .on(table.campaign_id, table.expires_at)
+      .where(sql`${table.redeemed_at} is null`),
+  ],
+);
 
 // One checkout, keyed by the payment session id so the webhook can upsert
 // idempotently. `status` is paid | failed | shipped | rejected | refunded.
@@ -1488,6 +1514,7 @@ export const commerceDrizzleSchema = {
   companies: commerceCompanies,
   designs: commerceDesigns,
   discounts: commerceDiscounts,
+  discountRedemptions: commerceDiscountRedemptions,
   fulfillmentAccounts: commerceFulfillmentAccounts,
   fulfillmentEvents: commerceFulfillmentEvents,
   fulfillmentJobs: commerceFulfillmentJobs,
