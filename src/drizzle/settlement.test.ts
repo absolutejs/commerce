@@ -38,6 +38,7 @@ async function setup(
     schema.commerceMemberships,
     schema.commerceMembershipCollections,
     schema.commerceMembershipChanges,
+    schema.commerceRenewalWorkers,
     schema.commerceMembershipAccounts,
     schema.commerceMembershipInvoices,
     schema.commerceLoyalty,
@@ -721,6 +722,7 @@ if (process.env.COMMERCE_TEST_PG_SOCKET)
     loyaltyScenario,
     discountPlanScenario,
     planScenario,
+    workerScenario,
     renewalGuardScenario,
     membershipScenario,
     disputeScenario,
@@ -3179,6 +3181,22 @@ async function renewalGuardScenario({
     automatic = false;
     expect((await process()).status).toBe("paid");
     expect(credits.size).toBe(2);
+    // Webhooks can be duplicated and arrive after recovery. Only a fresh
+    // installation-scoped read can determine the current entitlement.
+    for (const event of ["paid", "paid", "old_failure", "old_cancel"]) {
+      const result = await schema.reconcileMembershipEvent(
+        db,
+        { ownerKey, installationId, provider: "stripe" },
+        event,
+        "signature",
+        {
+          ...services,
+          verifySubscriptionEvent: async () => remote.subscriptionId,
+        },
+      );
+      expect(result?.active).toBeTrue();
+    }
+    expect(credits.size).toBe(2);
     setSystemTime(new Date(end + 1));
     snapshot = { ...snapshot, invoiceId: "next", start: end, end: end + 90000 };
     status = "draft";
@@ -3223,4 +3241,114 @@ async function renewalGuardScenario({
   } finally {
     setSystemTime();
   }
+}
+
+test(
+  "merchant sweep leases, recovery and private evidence",
+  () => fixture(workerScenario),
+  30000,
+);
+async function workerScenario({
+  db,
+  ownerKey,
+  installationId,
+}: Awaited<ReturnType<typeof setup>>) {
+  const workers = schema.commerceRenewalWorkers,
+    accounts = schema.commerceMembershipAccounts;
+  const audit = () => schema.auditRenewalWorker(db, ownerKey);
+  expect((await audit()).stalled).toBe(true);
+  const seen: string[] = [];
+  const services: schema.RenewalProvider & schema.MembershipServices = {
+    armRenewals: async ({ guardId }) => ({
+      guardId,
+      from: Date.now() + 600000,
+    }),
+    readSubscription: async (id) => {
+      seen.push(id);
+      throw Error("PRIVATE_MARKER");
+    },
+    inspectRenewal: async () => null,
+    advanceRenewal: async () => {
+      throw Error();
+    },
+    restoreRenewals: async () => {
+      restored++;
+    },
+  };
+  let restored = 0;
+  for (let n = 0; n < 3; n++)
+    await schema.bindMembership(
+      db,
+      {
+        ownerKey,
+        installationId,
+        customerId: "customer" + n,
+        planId: "plan",
+        provider: "stripe",
+        providerCustomerId: "cus" + n,
+        subscriptionId: "sub_" + n,
+        priceId: "price_1",
+        renewal: limit80,
+      },
+      services,
+    );
+  const rows = await db.select().from(accounts).orderBy(accounts.id);
+  const options = { ownerKey, limit: 1, resolve: async () => services };
+  const run = () => schema.runRenewalSweep(db, options);
+  let competing = false;
+  const first = await schema.runRenewalSweep(db, {
+    ...options,
+    resolve: async () => {
+      if (!competing) {
+        competing = true;
+        expect((await run()).status).toBe("busy");
+      }
+      return services;
+    },
+  });
+  expect(first).toMatchObject({ status: "complete", processed: 3, reviews: 3 });
+  expect(new Set(seen).size).toBe(3);
+  const report = await audit();
+  expect(report).toMatchObject({
+    stalled: false,
+    incomplete: false,
+    reviews: 3,
+    overdue: 0,
+    windows: 0,
+  });
+  expect(JSON.stringify(report)).not.toContain("PRIVATE_MARKER");
+  const firstRow = rows[0]!;
+  await db
+    .update(accounts)
+    .set({
+      renewal_guard: {
+        ...firstRow.renewal_guard!,
+        window: { id: "crash", until: Date.now() - 1 },
+      },
+    })
+    .where(eq(accounts.id, firstRow.id));
+  await db.update(workers).set({
+    token: crypto.randomUUID(),
+    after_account_id: rows[1]!.id,
+    lease_until: new Date(0),
+  });
+  expect(await audit()).toMatchObject({
+    expired: 1,
+    windows: 1,
+    stalled: true,
+  });
+  expect(await run()).toMatchObject({ processed: 1 });
+  expect(restored).toBe(1);
+  expect((await audit()).windows).toBe(0);
+  await expect(
+    schema.runRenewalSweep(db, {
+      ...options,
+      resolve: async () => {
+        await db.update(workers).set({ token: crypto.randomUUID() });
+        return services;
+      },
+    }),
+  ).rejects.toThrow("lease expired");
+  expect((await run()).status).toBe("busy");
+  expect((await schema.auditRenewalWorker(db, "other")).stalled).toBeTrue();
 }

@@ -5,6 +5,31 @@
 		{
 			"changes": [
 				{
+					"kind": "changed",
+					"summary": "Add worker progress storage and resume interrupted invoice collection",
+					"symbols": [
+						"commerceDrizzleSchema",
+						"RenewalProvider",
+						"processMembershipRenewal"
+					]
+				},
+				{
+					"kind": "added",
+					"summary": "Coordinate membership sweeps with recoverable leases and redacted worker evidence",
+					"symbols": [
+						"auditRenewalWorker",
+						"createMembershipRenewalWorker",
+						"runRenewalSweep",
+						"commerceRenewalWorkers"
+					]
+				}
+			],
+			"date": "2026-12-19",
+			"version": "0.40.1-beta.81"
+		},
+		{
+			"changes": [
+				{
 					"kind": "breaking",
 					"migration": {
 						"instruction": "Apply the renewal guard migration, enroll existing accounts with customer-approved limits, schedule the worker and use Commerce Stripe beta.23",

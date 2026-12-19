@@ -177,6 +177,7 @@ export type RenewalProvider = {
         status: "draft" | "open" | "paid";
         failed?: boolean;
         automatic: boolean;
+        paymentPending?: boolean;
       })
     | null
   >;
@@ -384,7 +385,7 @@ export async function processMembershipRenewal(
   for (let pass = 0; pass < 3; pass++) {
     const result = await services.inspectRenewal(cycle);
     if (!result) return { status: "review" } as const;
-    const { status, automatic, failed, ...snapshot } = result;
+    const { status, automatic, failed, paymentPending, ...snapshot } = result;
     check(
       key(snapshot.invoiceId) &&
         snapshot.start === start &&
@@ -473,7 +474,7 @@ export async function processMembershipRenewal(
     });
     if (decision === "blocked")
       return { status: "blocked", snapshot, ceiling } as const;
-    if (status === "paid" || automatic) {
+    if (status === "paid" || (automatic && !paymentPending)) {
       check(decision === "authorized");
       await db
         .update(collections)

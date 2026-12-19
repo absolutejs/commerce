@@ -649,7 +649,7 @@ Only a paid membership line qualifies for an allowance. If a coupon covers the e
 
 ## Guarding renewals in beta.80
 
-**Breaking migration.** Use Commerce Stripe beta.24. Stop old membership writers. Add the nullable renewal_guard JSONB column on commerce_membership_accounts, the nullable operator JSONB column on commerce_membership_changes and the commerce_membership_collections table including both unique indexes from commerceDrizzleSchema. Preserve invoice history. Resolve in-flight plan changes and previous unpaid invoices before enrollment. Expire old quotes. No worker should use an old proposal to authorize a charge.
+**Breaking migration.** Use Commerce Stripe beta.25 and Commerce beta.81. Stop old membership writers. Add the nullable renewal_guard JSONB column on commerce_membership_accounts, the nullable operator JSONB column on commerce_membership_changes and the commerce_membership_collections table including both unique indexes from commerceDrizzleSchema. Preserve invoice history. Resolve in-flight plan changes and previous unpaid invoices before enrollment. Expire old quotes. No worker should use an old proposal to authorize a charge.
 
 Save the customer's explicit approval for the recurring maximum in minor units and the lowercase currency. This approval is separate from the initial purchase or upgrade proration. Supply renewal on bindMembership and every target. Do not derive consent from past spending. For each existing account, run enrollMembershipRenewals(db, scope, renewal, stripe) with that approval. Existing access still follows its verified period, but unguarded memberships cannot reconcile new paid periods. Run enrollment again with identical scope and limit to recover a lost binding response. Inspect failed migrations privately. An incomplete enrollment does not prove Stripe has stopped collection.
 
@@ -697,3 +697,35 @@ await processMembershipRenewal(db, scope, services, {
 For an immediate upgrade, pass operator as the fifth argument of confirmMembershipChange. Commerce requires at least 24 hours before renewal and records a window for one change lasting up to two minutes or quote expiry. The adapter temporarily lifts the hold, attempts the approved change and restores the hold in finally. The scheduled worker restores expired windows before resuming processing. If a crash interrupts restoration the subscription may be unpaused until recovery. Alert on these windows and restore the hold in Stripe if workers are unavailable. Review ambiguous submissions using reviewMembershipChange. Do not blindly submit again. Downgrades keep the hold in place.
 
 Use auditMemberships for read-only checks. Only the aggregate evidence belongs in Doctor. Enrollment gaps, open windows, blocked collections and provider drift require private investigation.
+
+## Managed renewals in beta.81
+
+Stop older workers and pair with Commerce Stripe beta.25. Apply the beta.80 guard migration and add commerce_renewal_workers from commerceDrizzleSchema, including the merchant primary key. Inspect previously released invoices that are still open and unattempted before cutover. Never issue a replacement charge to resolve an uncertain payment. The adapter enables invoice automation, rechecks the approved total and explicitly initiates the first off-session payment. Stripe manages subsequent retries according to the account settings.
+
+Install @absolutejs/queue and run the following on a long-lived server per merchant. The scheduler receives the owner key as its tenant. Use opaque internal keys. Keep findings, installation credentials and errors on the server.
+
+```ts
+import { createWakeScheduler } from "@absolutejs/queue";
+import {
+  createMembershipRenewalWorker,
+  auditRenewalWorker,
+} from "@absolutejs/commerce/drizzle";
+
+const worker = createMembershipRenewalWorker(db, {
+  ownerKey,
+  createWakeScheduler,
+  resolve: resolveInstallationServices,
+  onError: reportPrivateError,
+  onComplete: (result) => {
+    if (result.status === "complete" && result.reviews) alertOperations();
+  },
+});
+worker.start();
+// During shutdown
+worker.drain();
+await worker.stop();
+```
+
+For a platform cron job, call runRenewalSweep(db, {ownerKey, resolve}) once per minute instead. Resolve the original installation and provider into the same trusted services as runMembershipRenewals. Set bounded request timeouts. A sweep prioritizes expired holds, then saves progress after each page. The two-minute database lease excludes competing sweeps and fences stale checkpoints. A crash can replay an unfinished page. Keep provider and credit operations idempotent. Manual runMembershipRenewals calls bypass the sweep lease.
+
+Monitor independently with auditRenewalWorker(db, ownerKey). Save only its aggregate return value and run `absolute doctor --commerce --evidence worker.json` within one minute using Doctor 0.44+. Missing progress for three minutes, expired leases, a sweep older than ten minutes, expired upgrade windows, overdue periods and unresolved reviews require investigation. A current upgrade window produces a warning. Worker health and auditMemberships cover separate concerns. Continue live provider reconciliation.

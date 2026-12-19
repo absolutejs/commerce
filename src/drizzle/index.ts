@@ -1443,6 +1443,17 @@ export const commerceMemberships = pgTable("memberships", {
   subscription_id: varchar({ length: 255 }),
 });
 
+export const commerceRenewalWorkers = pgTable("commerce_renewal_workers", {
+  owner_key: varchar({ length: 160 }).primaryKey(),
+  token: uuid(),
+  lease_until: timestamp({ withTimezone: true }),
+  after_account_id: uuid(),
+  last_progress: timestamp({ withTimezone: true }),
+  last_complete: timestamp({ withTimezone: true }),
+  pending_reviews: integer().notNull().default(0),
+  last_reviews: integer().notNull().default(0),
+});
+
 export const commerceMembershipAccounts = pgTable(
   "commerce_membership_accounts",
   {
@@ -1763,6 +1774,7 @@ export const commerceDrizzleSchema = {
   memberships: commerceMemberships,
   membershipCollections: commerceMembershipCollections,
   membershipChanges: commerceMembershipChanges,
+  renewalWorkers: commerceRenewalWorkers,
   membershipAccounts: commerceMembershipAccounts,
   membershipInvoices: commerceMembershipInvoices,
   groupOrders: commerceGroupOrders,
@@ -1797,6 +1809,7 @@ export const commerceDrizzleSchema = {
 
 export * from "./queries";
 export * from "./membership";
+export * from "./renewalWorker";
 export * from "./catalogQueries";
 export * from "./storefrontMerchandising";
 export * from "./storefrontPayments";
