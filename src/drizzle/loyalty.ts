@@ -1,0 +1,412 @@
+import { and, asc, desc, eq, gt, isNull, sql } from "drizzle-orm";
+import {
+  commerceLoyaltyAccounts as accounts,
+  commerceLoyaltyLedger as ledger,
+  commerceLoyalty as legacy,
+  commerceGiftCards as cards,
+  commerceCheckoutIntents as intents,
+  type commerceStorefrontOrders,
+} from "./index";
+import type { CommerceDb } from "./queries";
+import { issueGiftCard } from "./giftCards";
+import { auditLimit, auditPage, type BalancePage } from "./balanceAudit";
+
+type Scope = { ownerKey: string; currency: string };
+type Customer = Scope & { customerId: string };
+type Account = typeof accounts.$inferSelect;
+type Order = typeof commerceStorefrontOrders.$inferSelect;
+type Snapshot = NonNullable<typeof intents.$inferSelect.loyalty>;
+export type LoyaltyReward = Omit<Snapshot, "accountId"> & {
+  customerId: string;
+};
+function reject(): never {
+  throw Error("Invalid or unavailable loyalty operation");
+}
+function key(value: string, max = 200) {
+  if (
+    typeof value !== "string" ||
+    !value.trim() ||
+    value !== value.trim() ||
+    value.length > max ||
+    value.includes("\0")
+  )
+    reject();
+  return value;
+}
+function count(n: number, min = 1, max = 2147483647) {
+  if (!Number.isSafeInteger(n) || n < min || n > max) reject();
+  return n;
+}
+function scope(s: Scope) {
+  if (!/^[A-Z]{3}$/.test(key(s.currency, 3))) reject();
+  return and(
+    eq(accounts.owner_key, key(s.ownerKey, 160)),
+    eq(accounts.currency, s.currency),
+  );
+}
+function customer(c: Customer) {
+  return and(scope(c), eq(accounts.customer_id, key(c.customerId)));
+}
+export async function getLoyalty(db: CommerceDb, c: Customer) {
+  return (await db.select().from(accounts).where(customer(c)))[0] ?? null;
+}
+export function listLoyalty(db: CommerceDb, c: Scope & { limit?: number }) {
+  return db
+    .select()
+    .from(accounts)
+    .where(scope(c))
+    .orderBy(desc(accounts.points), asc(accounts.id))
+    .limit(count(c.limit ?? 50, 1, 100));
+}
+async function lock(db: CommerceDb, where: ReturnType<typeof customer>) {
+  const [row] = await db.select().from(accounts).where(where).for("update");
+  if (!row) reject();
+  return row;
+}
+async function inspect(db: CommerceDb, a: Account) {
+  const [s] = await db
+    .select({
+      total: sql<number>`sum(${ledger.delta})`.mapWith(Number),
+      opened:
+        sql<number>`count(*) filter(where ${ledger.operation}='opening')`.mapWith(
+          Number,
+        ),
+      pending:
+        sql<number>`count(*) filter(where ${ledger.shortfall}>0 and ${ledger.resolution} is null)`.mapWith(
+          Number,
+        ),
+    })
+    .from(ledger)
+    .where(eq(ledger.account_id, a.id));
+  return {
+    matched:
+      s?.opened === 1 &&
+      s.total === a.points &&
+      a.points >= 0 &&
+      Number.isSafeInteger(a.points),
+    pending: !!s?.pending,
+  };
+}
+async function post(
+  tx: CommerceDb,
+  a: Account,
+  operation: string,
+  delta: number,
+  extra: Partial<
+    Pick<
+      typeof ledger.$inferInsert,
+      "card_id" | "credit_cents" | "order_id" | "shortfall"
+    >
+  > = {},
+) {
+  const points = count(a.points + delta, 0, Number.MAX_SAFE_INTEGER);
+  await tx
+    .insert(ledger)
+    .values({ account_id: a.id, operation, delta, ...extra });
+  await tx.update(accounts).set({ points }).where(eq(accounts.id, a.id));
+}
+function code(v: string) {
+  return key(key(v, 20).toUpperCase(), 20);
+}
+export async function ensureLoyalty(
+  db: CommerceDb,
+  c: Customer & { referralCode: string; referredBy?: string },
+) {
+  return db.transaction(async (tx) => {
+    const where = customer(c),
+      own = code(c.referralCode);
+    let ref: Account | undefined;
+    if (c.referredBy !== undefined) {
+      const target = code(c.referredBy);
+      if (target === own) reject();
+      [ref] = await tx
+        .select()
+        .from(accounts)
+        .where(and(scope(c), eq(accounts.referral_code, target)));
+      if (!ref || ref.customer_id === c.customerId) reject();
+    }
+    const [created] = await tx
+      .insert(accounts)
+      .values({
+        owner_key: c.ownerKey,
+        currency: c.currency,
+        customer_id: c.customerId,
+        referral_code: own,
+        referrer_id: ref?.id,
+      })
+      .onConflictDoNothing({
+        target: [accounts.owner_key, accounts.currency, accounts.customer_id],
+      })
+      .returning();
+    if (created) {
+      await post(tx, created, "opening", 0);
+      return created;
+    }
+    const prior = await lock(tx, where);
+    if (ref && prior.referrer_id !== ref.id) reject();
+    return prior;
+  });
+}
+// Legacy rows stay read-only. Never infer identity or referral eligibility from email.
+export async function assignLoyalty(
+  db: CommerceDb,
+  c: Customer & {
+    legacyEmail: string;
+    expectedPoints: number;
+    referralCode: string;
+  },
+) {
+  customer(c);
+  return db.transaction(async (tx) => {
+    const [old] = await tx
+      .select()
+      .from(legacy)
+      .where(eq(legacy.email, key(c.legacyEmail, 320)))
+      .for("update");
+    if (!old || old.points !== count(c.expectedPoints, 0)) reject();
+    const [a] = await tx
+      .insert(accounts)
+      .values({
+        owner_key: c.ownerKey,
+        currency: c.currency,
+        customer_id: c.customerId,
+        legacy_email: old.email,
+        referral_code: code(c.referralCode),
+      })
+      .onConflictDoNothing()
+      .returning();
+    if (!a) reject();
+    await post(tx, a, "opening", old.points);
+    return { ...a, points: old.points };
+  });
+}
+export async function redeemLoyalty(
+  db: CommerceDb,
+  c: Customer & { idempotencyKey: string; points: number; creditCents: number },
+) {
+  const operation = "redeem:" + key(c.idempotencyKey),
+    points = count(c.points),
+    cents = count(c.creditCents);
+  return db.transaction(async (tx) => {
+    const a = await lock(tx, customer(c));
+    const [prior] = await tx
+      .select()
+      .from(ledger)
+      .where(and(eq(ledger.account_id, a.id), eq(ledger.operation, operation)));
+    if (prior) {
+      if (
+        prior.delta !== -points ||
+        prior.credit_cents !== cents ||
+        !prior.card_id
+      )
+        reject();
+      const [card] = await tx
+        .select()
+        .from(cards)
+        .where(
+          and(
+            eq(cards.id, prior.card_id),
+            eq(cards.owner_key, c.ownerKey),
+            eq(cards.currency, c.currency),
+          ),
+        );
+      if (!card || card.initial_cents !== cents) reject();
+      return card;
+    }
+    const state = await inspect(tx, a);
+    if (!state.matched || state.pending || a.points < points) reject();
+    const card = await issueGiftCard(tx, {
+      ownerKey: c.ownerKey,
+      currency: c.currency,
+      code: crypto.randomUUID(),
+      cents,
+    });
+    await post(tx, a, operation, -points, {
+      card_id: card.id,
+      credit_cents: cents,
+    });
+    return card;
+  });
+}
+export async function snapshotReward(
+  db: CommerceDb,
+  s: Scope,
+  r: LoyaltyReward,
+): Promise<Snapshot> {
+  const a = await getLoyalty(db, { ...s, customerId: r.customerId });
+  if (!a) reject();
+  return {
+    accountId: a.id,
+    pointsPerUnit: count(r.pointsPerUnit, 1, 1000000),
+    unitCents: count(r.unitCents),
+    referralPoints: count(r.referralPoints, 0),
+  };
+}
+const earned = (r: Snapshot, cents: number) =>
+  Math.floor(cents / r.unitCents) * r.pointsPerUnit;
+// A referrer must predate the referred account. Always lock child before parent.
+async function participants(tx: CommerceDb, o: Order, r: Snapshot) {
+  const s = scope({
+    ownerKey: o.owner_key,
+    currency: o.currency.toUpperCase(),
+  });
+  const account = await lock(tx, and(s, eq(accounts.id, r.accountId)));
+  const parent =
+    account.referrer_id &&
+    r.referralPoints &&
+    (!account.first_order_id || account.first_order_id === o.id)
+      ? await lock(tx, and(s, eq(accounts.id, account.referrer_id)))
+      : null;
+  return { account, parent };
+}
+export async function award(tx: CommerceDb, o: Order, r: Snapshot | null) {
+  const total = o.amount_cents + o.gift_card_cents;
+  if (!r || !total) return;
+  const { account, parent } = await participants(tx, o, r);
+  await post(tx, account, "earn:" + o.id, earned(r, total), { order_id: o.id });
+  if (!account.first_order_id) {
+    await tx
+      .update(accounts)
+      .set({ first_order_id: o.id })
+      .where(eq(accounts.id, account.id));
+    if (parent)
+      await post(tx, parent, "referral:" + o.id, r.referralPoints, {
+        order_id: o.id,
+      });
+  }
+}
+export async function reverseReward(
+  tx: CommerceDb,
+  o: Order,
+  actionId: string,
+  refunded: number,
+  current: number,
+) {
+  const [intent] = await tx
+    .select({ reward: intents.loyalty })
+    .from(intents)
+    .where(
+      and(eq(intents.id, o.intent_id), eq(intents.owner_key, o.owner_key)),
+    );
+  const r = intent?.reward;
+  if (!r) return;
+  const [entry] = await tx
+    .select()
+    .from(ledger)
+    .where(
+      and(
+        eq(ledger.account_id, r.accountId),
+        eq(ledger.operation, "earn:" + o.id),
+      ),
+    );
+  if (!entry) return; // cancelled during payment review, before fulfillment was queued
+  const { account, parent } = await participants(tx, o, r);
+  const remaining = o.amount_cents + o.gift_card_cents - refunded;
+  async function reverse(a: Account, n: number) {
+    if (!n) return;
+    const debit = Math.min(n, a.points);
+    await post(tx, a, "refund:" + actionId, -debit, {
+      order_id: o.id,
+      shortfall: n - debit,
+    });
+  }
+  await reverse(account, earned(r, remaining + current) - earned(r, remaining));
+  if (parent && !remaining) await reverse(parent, r.referralPoints);
+}
+const pending = () => and(gt(ledger.shortfall, 0), isNull(ledger.resolution));
+export async function reviewLoyalty(db: CommerceDb, s: BalancePage) {
+  return db
+    .select({
+      id: ledger.id,
+      customerId: accounts.customer_id,
+      currency: accounts.currency,
+      orderId: ledger.order_id,
+      shortfall: ledger.shortfall,
+    })
+    .from(ledger)
+    .innerJoin(accounts, eq(accounts.id, ledger.account_id))
+    .where(
+      and(
+        eq(accounts.owner_key, s.ownerKey),
+        pending(),
+        s.after ? gt(ledger.id, s.after) : undefined,
+      ),
+    )
+    .orderBy(asc(ledger.id))
+    .limit(auditLimit(s));
+}
+export async function resolveLoyaltyReview(
+  db: CommerceDb,
+  c: Customer & {
+    reviewId: string;
+    operatorId: string;
+    resolution: "recover" | "waive";
+    expectedShortfall: number;
+  },
+) {
+  return db.transaction(async (tx) => {
+    const a = await lock(tx, customer(c));
+    const [row] = await tx
+      .select()
+      .from(ledger)
+      .where(
+        and(eq(ledger.account_id, a.id), eq(ledger.id, c.reviewId), pending()),
+      )
+      .for("update");
+    if (
+      !row ||
+      row.shortfall !==
+        count(c.expectedShortfall, 1, Number.MAX_SAFE_INTEGER) ||
+      !(await inspect(tx, a)).matched
+    )
+      reject();
+    if (c.resolution === "recover")
+      await post(tx, a, "recover:" + row.id, -row.shortfall, {
+        order_id: row.order_id,
+      });
+    else if (c.resolution !== "waive") reject();
+    await tx
+      .update(ledger)
+      .set({
+        resolution: c.resolution,
+        operator_id: key(c.operatorId, 160),
+        resolved_at: new Date(),
+      })
+      .where(eq(ledger.id, row.id));
+  });
+}
+export async function auditLoyalty(db: CommerceDb, s: BalancePage) {
+  const limit = auditLimit(s),
+    at = Date.now();
+  return db.transaction(async (tx) => {
+    const rows = await tx
+      .select()
+      .from(accounts)
+      .where(
+        and(
+          eq(accounts.owner_key, s.ownerKey),
+          s.after ? gt(accounts.id, s.after) : undefined,
+        ),
+      )
+      .orderBy(asc(accounts.id))
+      .limit(limit + 1)
+      .for("share");
+    const findings = [];
+    for (const a of rows.slice(0, limit)) {
+      const state = await inspect(tx, a);
+      findings.push({
+        accountId: a.id,
+        pending: state.pending,
+        matched: state.matched && !state.pending,
+      });
+    }
+    return auditPage(
+      "loyalty-reconciliation",
+      at,
+      findings,
+      rows,
+      limit,
+      s.after,
+    );
+  });
+}

@@ -430,103 +430,17 @@ export const setMembershipStatus = async (
   return row;
 };
 
-// ---- Loyalty + referrals ----
-
-// Fetch a customer's loyalty row, creating it with `referralCode` if absent.
-// The caller supplies the code (generated app-side) so this stays deterministic.
-export const ensureLoyalty = async (
-  db: CommerceDb,
-  email: string,
-  referralCode: string,
-) => {
-  const [row] = await db
-    .insert(commerceLoyalty)
-    .values({ email, referral_code: referralCode })
-    .onConflictDoNothing({ target: commerceLoyalty.email })
-    .returning();
-  if (row) return row;
-  const [existing] = await db
-    .select()
-    .from(commerceLoyalty)
-    .where(eq(commerceLoyalty.email, email))
-    .limit(1);
-
-  return existing;
-};
-
-// Top loyalty balances first — for an admin leaderboard / VIP view.
-export const listLoyalty = (db: CommerceDb, limit = 100) =>
-  db
-    .select()
-    .from(commerceLoyalty)
-    .orderBy(desc(commerceLoyalty.points))
-    .limit(limit);
-
-export const getLoyalty = async (db: CommerceDb, email: string) => {
-  const [row] = await db
-    .select()
-    .from(commerceLoyalty)
-    .where(eq(commerceLoyalty.email, email))
-    .limit(1);
-
-  return row ?? null;
-};
-
-export const getLoyaltyByReferralCode = async (
-  db: CommerceDb,
-  code: string,
-) => {
-  const [row] = await db
-    .select()
-    .from(commerceLoyalty)
-    .where(eq(commerceLoyalty.referral_code, code))
-    .limit(1);
-
-  return row ?? null;
-};
-
-export const addLoyaltyPoints = async (
-  db: CommerceDb,
-  email: string,
-  points: number,
-) => {
-  const [row] = await db
-    .update(commerceLoyalty)
-    .set({ points: sql`${commerceLoyalty.points} + ${points}` })
-    .where(eq(commerceLoyalty.email, email))
-    .returning();
-
-  return row;
-};
-
-export const spendLoyaltyPoints = async (
-  db: CommerceDb,
-  email: string,
-  points: number,
-) => {
-  const [row] = await db
-    .update(commerceLoyalty)
-    .set({ points: sql`GREATEST(${commerceLoyalty.points} - ${points}, 0)` })
-    .where(eq(commerceLoyalty.email, email))
-    .returning();
-
-  return row;
-};
-
-export const setReferredBy = async (
-  db: CommerceDb,
-  email: string,
-  code: string,
-) => {
-  const [row] = await db
-    .update(commerceLoyalty)
-    .set({ referred_by: code })
-    .where(eq(commerceLoyalty.email, email))
-    .returning();
-
-  return row;
-};
-
+export {
+  ensureLoyalty,
+  assignLoyalty,
+  getLoyalty,
+  listLoyalty,
+  redeemLoyalty,
+  reviewLoyalty,
+  resolveLoyaltyReview,
+  auditLoyalty,
+  type LoyaltyReward,
+} from "./loyalty";
 // ---- Web Push subscriptions ----
 
 export const savePushSubscription = async (

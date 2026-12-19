@@ -1,3 +1,4 @@
+import { award, snapshotReward, type LoyaltyReward } from "./loyalty";
 import {
   reserveDiscount,
   releaseDiscount,
@@ -182,6 +183,7 @@ async function queuePaidOrder(
   intent: Intent,
   order: typeof commerceStorefrontOrders.$inferSelect,
 ) {
+  await award(tx, order, intent.loyalty);
   await tx.insert(commerceStorefrontFulfillmentJobs).values({
     order_id: order.id,
     payload: {
@@ -1065,18 +1067,21 @@ export const createStorefrontPaymentService = (options: {
 
       return acknowledged;
     },
-    checkout: async (input: {
-      discountCode?: string;
-      giftCard?: { code: string; limitCents?: number };
-      cancelUrl: string;
-      idempotencyKey: string;
-      installationId: string;
-      lines: StorefrontCartLineInput[];
-      orderAccessToken: string;
-      ownerKey: string;
-      storefront: PublishedStorefront;
-      successUrl: string;
-    }) => {
+    checkout: async (
+      input: {
+        discountCode?: string;
+        giftCard?: { code: string; limitCents?: number };
+        cancelUrl: string;
+        idempotencyKey: string;
+        installationId: string;
+        lines: StorefrontCartLineInput[];
+        orderAccessToken: string;
+        ownerKey: string;
+        storefront: PublishedStorefront;
+        successUrl: string;
+      },
+      reward?: LoyaltyReward,
+    ) => {
       const installed = await requireEnabled(
         input.ownerKey,
         input.installationId,
@@ -1112,7 +1117,26 @@ export const createStorefrontPaymentService = (options: {
               ownerKey: input.ownerKey,
               currency: input.storefront.catalog.currency.toUpperCase(),
             });
+      if (
+        "loyalty" in input ||
+        "reward" in input ||
+        (reward !== undefined &&
+          (!reward || input.ownerKey !== input.storefront.catalog.ownerKey))
+      )
+        throw new StorefrontPaymentError("checkout_identity_conflict");
+      const loyalty =
+        reward === undefined
+          ? undefined
+          : await snapshotReward(
+              options.db,
+              {
+                ownerKey: input.ownerKey,
+                currency: input.storefront.catalog.currency.toUpperCase(),
+              },
+              reward,
+            );
       const requestDigest = storefrontCheckoutRequestDigest({
+        ...(loyalty ? { loyalty } : {}),
         ...(giftCard ? { giftCard } : {}),
         ...(discountCode === undefined ? {} : { discountCode }),
         catalogId: input.storefront.catalog.id,
@@ -1158,6 +1182,7 @@ export const createStorefrontPaymentService = (options: {
               owner_key: input.ownerKey,
               quote,
               request_digest: requestDigest,
+              loyalty,
             })
             .onConflictDoNothing()
             .returning();

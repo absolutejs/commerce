@@ -32,6 +32,9 @@ async function setup(
     schema.commerceStorefrontOrderActions,
     schema.commerceStorefrontCases,
     schema.commerceStorefrontCaseEvents,
+    schema.commerceLoyalty,
+    schema.commerceLoyaltyAccounts,
+    schema.commerceLoyaltyLedger,
     schema.commerceGiftCards,
     schema.commerceGiftCardLedger,
     schema.commerceGiftCardHolds,
@@ -703,7 +706,12 @@ test(
 
 // Optional integration run against a disposable PostgreSQL Unix socket.
 if (process.env.COMMERCE_TEST_PG_SOCKET)
-  for (const scenario of [inventoryScenario, discountScenario, giftScenario])
+  for (const scenario of [
+    inventoryScenario,
+    discountScenario,
+    giftScenario,
+    loyaltyScenario,
+  ])
     test(
       scenario.name + " across eight PostgreSQL connections",
       async () => {
@@ -1314,6 +1322,30 @@ async function giftScenario({
   orders,
   jobs,
 }: Awaited<ReturnType<typeof setup>>) {
+  const buyer = { ownerKey, currency: "USD", customerId: "PRIVATE-BUYER" },
+    parent = { ...buyer, customerId: "PRIVATE-PARENT" };
+  const policy = {
+    customerId: buyer.customerId,
+    pointsPerUnit: 2,
+    unitCents: 100,
+    referralPoints: 5,
+  };
+  const points = async (c = buyer) => (await schema.getLoyalty(db, c)).points;
+  const enroll = (c, referralCode, referredBy?) =>
+    schema.ensureLoyalty(db, { ...c, referralCode, referredBy });
+  await enroll(parent, "parent");
+  await expect(enroll(parent, "new", "parent")).rejects.toThrow();
+  await expect(
+    enroll({ ...buyer, currency: "EUR" }, "buyer", "parent"),
+  ).rejects.toThrow();
+  await expect(
+    enroll({ ...buyer, ownerKey: "elsewhere" }, "buyer", "parent"),
+  ).rejects.toThrow();
+  await Promise.all([
+    enroll(buyer, "buyer", "parent"),
+    enroll(buyer, "buyer", "PARENT"),
+  ]);
+  await expect(enroll(parent, "parent", "buyer")).rejects.toThrow();
   const account = { ownerKey, currency: "USD", code: "PRIVATE-GIFT" };
   const {
     issueGiftCard,
@@ -1399,19 +1431,26 @@ async function giftScenario({
     currency: "USD",
     amount_off: 100,
   });
-  const checkout = (idempotencyKey: string, limitCents = 500) =>
-    service.checkout({
-      ownerKey,
-      installationId,
-      idempotencyKey,
-      orderAccessToken: "token",
-      giftCard: { code: account.code, limitCents },
-      discountCode: "SAVE",
-      storefront,
-      lines: [{ listingId: "listing", variantId: "shirt", quantity: 2 }],
-      successUrl: "ok",
-      cancelUrl: "cancel",
-    });
+  const checkout = (
+    idempotencyKey: string,
+    limitCents = 500,
+    reward = policy,
+  ) =>
+    service.checkout(
+      {
+        ownerKey,
+        installationId,
+        idempotencyKey,
+        orderAccessToken: "token",
+        giftCard: { code: account.code, limitCents },
+        discountCode: "SAVE",
+        storefront,
+        lines: [{ listingId: "listing", variantId: "shirt", quantity: 2 }],
+        successUrl: "ok",
+        cancelUrl: "cancel",
+      },
+      reward,
+    );
   const pay = (id: string, amount = 400, failed = false) =>
     service.processWebhook({
       ownerKey,
@@ -1454,6 +1493,10 @@ async function giftScenario({
   await pay(first.checkoutIntentId, 400, true);
   expect((await getGiftCard(db, account)).availableCents).toBe(500);
   const second = await checkout("second", 300);
+  expect(await points()).toBe(0);
+  await expect(
+    checkout("second", 300, { ...policy, referralPoints: 10 }),
+  ).rejects.toThrow();
   expect(second.checkout.charged).toBe(600);
   await expect(pay(second.checkoutIntentId, 900)).rejects.toThrow();
   await Promise.all([
@@ -1463,6 +1506,12 @@ async function giftScenario({
   expect(await balance()).toBe(200);
   const paid = await order(second.checkoutIntentId);
   expect(paid.gift_card_cents).toBe(300);
+  expect(await points()).toBe(18);
+  expect(await points(parent)).toBe(5);
+  const spend = (c, points, idempotencyKey = "once") =>
+    schema.redeemLoyalty(db, { ...c, points, creditCents: 10, idempotencyKey });
+  await spend(buyer, 10);
+  await spend(parent, 5);
   await db
     .update(orders)
     .set({ status: "fulfilled" })
@@ -1518,11 +1567,13 @@ async function giftScenario({
   expect((await actions.requestRefund(a)).id).toBe(a1.id);
   await expect(actions.requestRefund(b)).rejects.toThrow();
   expect(await run()).toBe("pending");
+  expect(await points()).toBe(8);
   expect(await balance()).toBe(200);
   clock += 10;
   pending = false;
   expect(await run()).toBe("complete");
   expect(await balance()).toBe(200);
+  expect(await points()).toBe(2);
   const b1 = await actions.requestRefund(b);
   expect([b1.provider_cents, b1.credit_cents]).toEqual([350, 100]);
   pending = true;
@@ -1543,12 +1594,34 @@ async function giftScenario({
   await expect(
     actions.quarantineAction(ownerKey, a1.id, "stale"),
   ).rejects.toThrow();
+  expect(await points()).toBe(0);
+  const reviewRows = () => schema.reviewLoyalty(db, { ownerKey });
+  const rows = await reviewRows();
+  expect(rows.map((r) => r.shortfall).sort()).toEqual([4, 5, 6]);
+  expect((await schema.auditLoyalty(db, { ownerKey })).evidence.conflicts).toBe(
+    2,
+  );
+  const resolve = (r, resolution, override = {}) =>
+    schema.resolveLoyaltyReview(db, {
+      ...buyer,
+      customerId: r.customerId,
+      reviewId: r.id,
+      expectedShortfall: r.shortfall,
+      operatorId: "ops",
+      resolution,
+      ...override,
+    });
+  await expect(resolve(rows[0], "recover")).rejects.toThrow();
+  await expect(
+    resolve(rows[0], "waive", { ownerKey: "other" }),
+  ).rejects.toThrow();
   const expired = await checkout("expired");
   clock += 61000;
   const current = await checkout("current");
   await pay(expired.checkoutIntentId);
   const held = await order(expired.checkoutIntentId);
   expect(held.status).toBe("gift_card_review");
+  expect(await points()).toBe(0);
   expect(held.gift_card_cents).toBe(0);
   expect(
     await db.select().from(jobs).where(eq(jobs.order_id, held.id)),
@@ -1590,6 +1663,14 @@ async function giftScenario({
     ).sort(),
   ).toEqual(["matched", "recovered"]);
   expect(await balance()).toBe(0);
+  expect(await points()).toBe(18);
+  expect(await points(parent)).toBe(0);
+  await expect(spend(buyer, 1, "blocked")).rejects.toThrow();
+  for (const row of rows)
+    await resolve(row, row.shortfall === 4 ? "recover" : "waive");
+  expect(await points()).toBe(14);
+  await expect(resolve(rows[0], "waive")).rejects.toThrow();
+  expect(await reviewRows()).toHaveLength(0);
   let providerCalls = 0;
   const cancellation = schema.createStorefrontOrderService({
     db,
@@ -1624,6 +1705,10 @@ async function giftScenario({
   );
   expect(providerCalls).toBe(1);
   expect(await balance()).toBe(500);
+  expect(await points()).toBe(0);
+  const [extra] = await reviewRows();
+  expect(extra.shortfall).toBe(4);
+  await resolve(extra, "waive");
   const failed = await checkout("failed-refund");
   await pay(failed.checkoutIntentId);
   const rejected = schema.createStorefrontOrderService({
@@ -1650,6 +1735,7 @@ async function giftScenario({
   const covered = await checkout("covered", 900);
   expect(covered.checkout.charged).toBe(0);
   await pay(covered.checkoutIntentId, 0);
+  expect(await points()).toBe(36);
   expect(await balance()).toBe(0);
   await cancellation.requestCancellation({
     ownerKey,
@@ -1664,7 +1750,21 @@ async function giftScenario({
   expect(providerCalls).toBe(1);
   expect(await balance()).toBe(900);
   const audit = await auditGiftCards(db, { ownerKey });
-  expect(audit.evidence.matched).toBe(3);
+  expect(await points()).toBe(18);
+  expect(audit.evidence.matched).toBe(5);
+  const twin = { ...buyer, customerId: "second-buyer" };
+  await enroll(twin, "twin", "parent");
+  const twins = await Promise.all(
+    ["x", "y"].map((k) =>
+      checkout(k, 100, { ...policy, customerId: twin.customerId }),
+    ),
+  );
+  await Promise.all(twins.map((t) => pay(t.checkoutIntentId, 800)));
+  expect(await points(parent)).toBe(5);
+  expect(await points(twin)).toBe(36);
+  expect((await schema.auditLoyalty(db, { ownerKey })).evidence.conflicts).toBe(
+    0,
+  );
   expect(JSON.stringify(audit)).not.toContain("PRIVATE");
   await db
     .update(cards)
@@ -1672,4 +1772,63 @@ async function giftScenario({
     .where(eq(cards.code, account.code));
   expect((await auditGiftCards(db, { ownerKey })).evidence.conflicts).toBe(1);
   await expect(direct("drift")).rejects.toThrow();
+}
+test(
+  "loyalty migration and serialized store credit",
+  () => fixture(loyaltyScenario),
+  30000,
+);
+async function loyaltyScenario({
+  db,
+  ownerKey,
+}: Awaited<ReturnType<typeof setup>>) {
+  const c = { ownerKey, currency: "USD", customerId: "PRIVATE" };
+  const m = {
+    ...c,
+    legacyEmail: "old@example.test",
+    referralCode: "fresh",
+    expectedPoints: 100,
+  };
+  await db.insert(schema.commerceLoyalty).values({
+    email: m.legacyEmail,
+    referral_code: "old",
+    points: 100,
+    referred_by: "stale",
+  });
+  await expect(
+    schema.assignLoyalty(db, { ...m, expectedPoints: 99 }),
+  ).rejects.toThrow();
+  const a = await schema.assignLoyalty(db, m);
+  expect(a.referrer_id).toBeNull();
+  await expect(
+    schema.assignLoyalty(db, { ...m, ownerKey: "other" }),
+  ).rejects.toThrow();
+  const spend = (idempotencyKey: string, points = 100, creditCents = 500) =>
+    schema.redeemLoyalty(db, { ...c, idempotencyKey, points, creditCents });
+  for (const points of [0, 1.5, -1, 101])
+    await expect(spend("bad", points)).rejects.toThrow();
+  const race = await Promise.allSettled(
+    Array.from({ length: 8 }, (_, i) => spend(String(i))),
+  );
+  expect(race.filter((r) => r.status === "fulfilled")).toHaveLength(1);
+  const key = String(race.findIndex((r) => r.status === "fulfilled"));
+  const cards = await Promise.all(Array.from({ length: 8 }, () => spend(key)));
+  expect(new Set(cards.map((c) => c.id)).size).toBe(1);
+  await expect(spend(key, 99)).rejects.toThrow();
+  await expect(spend(key, 100, 501)).rejects.toThrow();
+  expect((await schema.getLoyalty(db, c)).points).toBe(0);
+  expect((await schema.auditGiftCards(db, { ownerKey })).evidence.matched).toBe(
+    1,
+  );
+  expect((await schema.auditLoyalty(db, { ownerKey })).evidence.matched).toBe(
+    1,
+  );
+  await db
+    .update(schema.commerceLoyaltyAccounts)
+    .set({ points: 100 })
+    .where(eq(schema.commerceLoyaltyAccounts.id, a.id));
+  const audit = await schema.auditLoyalty(db, { ownerKey });
+  expect(audit.evidence.conflicts).toBe(1);
+  expect(JSON.stringify(audit.evidence)).not.toContain("PRIVATE");
+  await expect(spend("drift")).rejects.toThrow();
 }

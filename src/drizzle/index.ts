@@ -16,6 +16,7 @@
  * sync nobody reclaims.
  */
 import {
+  bigint,
   boolean,
   customType,
   index,
@@ -440,6 +441,12 @@ export const commerceCheckoutIntents = pgTable(
     access_token_hash: varchar({ length: 64 }),
     cart: portableJsonb().$type<StorefrontCartLineInput[]>().notNull(),
     catalog_id: uuid().notNull(),
+    loyalty: portableJsonb().$type<{
+      accountId: string;
+      pointsPerUnit: number;
+      unitCents: number;
+      referralPoints: number;
+    }>(),
     checkout_result: portableJsonb().$type<CheckoutResult>(),
     created_at: timestamp({ withTimezone: true }).notNull().defaultNow(),
     id: uuid().defaultRandom().primaryKey(),
@@ -1421,7 +1428,60 @@ export const commerceMemberships = pgTable("memberships", {
   subscription_id: varchar({ length: 255 }),
 });
 
-// A customer's loyalty record (one per email): points balance + a shareable
+export const commerceLoyaltyAccounts = pgTable(
+  "commerce_loyalty_accounts",
+  {
+    id: uuid().defaultRandom().primaryKey(),
+    owner_key: varchar({ length: 160 }).notNull(),
+    currency: varchar({ length: 3 }).notNull(),
+    customer_id: varchar({ length: 200 }).notNull(),
+    legacy_email: varchar({ length: 320 }),
+    referral_code: varchar({ length: 20 }).notNull(),
+    referrer_id: uuid(),
+    first_order_id: uuid(),
+    points: bigint({ mode: "number" }).notNull().default(0),
+    created_at: timestamp({ withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [
+    uniqueIndex("commerce_loyalty_customer_idx").on(
+      t.owner_key,
+      t.currency,
+      t.customer_id,
+    ),
+    uniqueIndex("commerce_loyalty_referral_idx").on(
+      t.owner_key,
+      t.currency,
+      t.referral_code,
+    ),
+    uniqueIndex("commerce_loyalty_legacy_idx").on(t.legacy_email),
+  ],
+);
+export const commerceLoyaltyLedger = pgTable(
+  "commerce_loyalty_ledger",
+  {
+    id: uuid().defaultRandom().primaryKey(),
+    account_id: uuid()
+      .notNull()
+      .references(() => commerceLoyaltyAccounts.id),
+    operation: varchar({ length: 240 }).notNull(),
+    delta: bigint({ mode: "number" }).notNull(),
+    card_id: uuid().references(() => commerceGiftCards.id),
+    credit_cents: integer(),
+    order_id: uuid().references(() => commerceStorefrontOrders.id),
+    shortfall: bigint({ mode: "number" }).notNull().default(0),
+    resolution: varchar({ length: 16 }),
+    operator_id: varchar({ length: 160 }),
+    resolved_at: timestamp({ withTimezone: true }),
+    created_at: timestamp({ withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [
+    uniqueIndex("commerce_loyalty_operation_idx").on(t.account_id, t.operation),
+    uniqueIndex("commerce_loyalty_card_idx").on(t.card_id),
+    index("commerce_loyalty_order_idx").on(t.order_id),
+  ],
+);
+
+// Legacy only. A customer's loyalty record (one per email): points balance + a shareable
 // referral code. Store credit is delivered as gift cards, so it rides the
 // existing gift-card rails rather than a separate ledger.
 export const commerceLoyalty = pgTable("loyalty", {
@@ -1581,6 +1641,8 @@ export const commerceDrizzleSchema = {
   groupStores: commerceGroupStores,
   inventory: commerceInventory,
   loyalty: commerceLoyalty,
+  loyaltyAccounts: commerceLoyaltyAccounts,
+  loyaltyLedger: commerceLoyaltyLedger,
   orders: commerceOrders,
   products: commerceProducts,
   productVariants: commerceProductVariants,

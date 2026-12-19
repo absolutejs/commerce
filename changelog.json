@@ -6,6 +6,69 @@
 			"changes": [
 				{
 					"kind": "changed",
+					"summary": "Apply snapshotted loyalty rates on settlement and reverse rewards on confirmed refunds.",
+					"symbols": [
+						"createStorefrontPaymentService",
+						"StorefrontPaymentService",
+						"createStorefrontOrderService",
+						"auditGiftCards"
+					]
+				},
+				{
+					"kind": "added",
+					"summary": "Journal rewards, issue store credit atomically and review shortfalls after refunds.",
+					"symbols": [
+						"assignLoyalty",
+						"redeemLoyalty",
+						"reviewLoyalty",
+						"resolveLoyaltyReview",
+						"auditLoyalty",
+						"commerceLoyaltyLedger",
+						"commerceLoyaltyAccounts",
+						"LoyaltyReward"
+					]
+				},
+				{
+					"kind": "changed",
+					"summary": "Regenerate inferred Drizzle result declarations with reordered fields. Existing runtime behavior is unchanged.",
+					"symbols": [
+						"deleteSavedDesign",
+						"saveDesign",
+						"createReturnRequest",
+						"createStorefrontAftercareEvidenceService",
+						"emitStorefrontOrderEvent",
+						"emitStorefrontCaseEvent",
+						"createStorefrontAftercareService",
+						"recordStorefrontDispute"
+					]
+				},
+				{
+					"kind": "breaking",
+					"migration": {
+						"instruction": "Stop old writers, migrate the Drizzle schema, explicitly assign old balances and switch to server-side checkout rewards and redeemLoyalty as documented in the README.",
+						"manual": true
+					},
+					"summary": "Scope points and immutable referrals to verified customer accounts and replace unchecked balance mutations.",
+					"symbols": [
+						"ensureLoyalty",
+						"getLoyalty",
+						"listLoyalty",
+						"getLoyaltyByReferralCode",
+						"setReferredBy",
+						"addLoyaltyPoints",
+						"spendLoyaltyPoints",
+						"commerceDrizzleSchema",
+						"commerceCheckoutIntents"
+					]
+				}
+			],
+			"date": "2026-12-19",
+			"version": "0.40.1-beta.73"
+		},
+		{
+			"changes": [
+				{
+					"kind": "changed",
 					"summary": "Apply one gift card after discounts, review short payments and restore credit after provider-first refunds.",
 					"symbols": [
 						"StorefrontCartQuote",

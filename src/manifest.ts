@@ -23,7 +23,7 @@ export const manifest = defineManifest<Record<never, never>, CommerceDb>()({
     accent: "#10b981",
     category: "commerce",
     description:
-      "Provider-agnostic commerce primitives: cart and pricing math, order + fulfillment lifecycle, discount codes, branded transactional-email building blocks, and a ready-made Drizzle schema (orders, inventory, quotes, gift cards, loyalty, reviews). Payments, shipping, and email ride pluggable vendor adapters (`@absolutejs/commerce-*`), so a shop keeps the gateway and carrier accounts it already has.",
+      "Provider-agnostic commerce primitives: cart and pricing math, order + fulfillment lifecycle, discount codes, branded transactional-email building blocks, and a ready-made Drizzle schema (orders, inventory, quotes, gift cards, scoped loyalty and referral rewards, reviews). Payments, shipping, and email ride pluggable vendor adapters (`@absolutejs/commerce-*`), so a shop keeps the gateway and carrier accounts it already has.",
     docsUrl: "https://github.com/absolutejs/commerce",
     name: "@absolutejs/commerce",
     tagline: "Sell products — cart, checkout, and shipping.",

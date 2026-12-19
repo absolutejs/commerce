@@ -1,3 +1,4 @@
+import { reverseReward } from "./loyalty";
 import { restoreGift } from "./giftCards";
 import { createHash } from "node:crypto";
 import type { FulfillmentOrder } from "../core/fulfillment";
@@ -328,6 +329,14 @@ export const createStorefrontOrderService = (options: {
       const total = order.amount_cents + order.gift_card_cents;
       if (refunded > total)
         throw new StorefrontOrderError("refund_not_allowed");
+      await reverseReward(
+        transaction,
+        order,
+        action.id,
+        refunded,
+        (action.provider_cents ?? order.amount_cents) +
+          (action.credit_cents ?? 0),
+      );
       const full = refunded === total;
       await transaction
         .update(commerceStorefrontOrders)

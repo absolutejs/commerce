@@ -1,6 +1,6 @@
 {
   "name": "@absolutejs/commerce",
-  "version": "0.40.1-beta.72",
+  "version": "0.40.1-beta.73",
   "description": "Provider-agnostic commerce primitives (cart, orders, fulfillment, shipping) for AbsoluteJS",
   "repository": {
     "type": "git",
@@ -182,6 +182,7 @@
     "doctorWiring": {
       "evidence": "checkout-reconciliation",
       "fulfillmentEvidence": "fulfillment-reconciliation",
+      "loyaltyEvidence": "loyalty-reconciliation",
       "giftCardEvidence": "gift-card-reconciliation",
       "contract": 1,
       "standaloneSlots": [

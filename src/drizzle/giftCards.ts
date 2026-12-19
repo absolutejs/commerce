@@ -1,3 +1,4 @@
+import { auditLimit, auditPage } from "./balanceAudit";
 import { and, asc, eq, gt, sql } from "drizzle-orm";
 import { StorefrontCartError } from "../core/storefront";
 import {
@@ -336,14 +337,7 @@ export async function auditGiftCards(
   db: CommerceDb,
   input: { ownerKey: string; after?: string; limit?: number },
 ) {
-  const limit = input.limit ?? 25;
-  if (
-    !validKey(input.ownerKey, 160) ||
-    !Number.isSafeInteger(limit) ||
-    limit < 1 ||
-    limit > 50
-  )
-    invalid();
+  const limit = auditLimit(input, invalid);
   const observedAt = Date.now();
   return db.transaction(async (tx) => {
     const rows = await tx
@@ -364,20 +358,13 @@ export async function auditGiftCards(
         cardId: row.id,
         matched: (await inspect(tx, row, new Date(observedAt))) !== null,
       });
-    const next = rows.length > limit ? rows[limit - 1]!.id : null;
-    const matched = findings.filter((f) => f.matched).length;
-    return {
+    return auditPage(
+      "gift-card-reconciliation",
+      observedAt,
       findings,
-      next,
-      evidence: {
-        contract: 1,
-        package: "@absolutejs/commerce",
-        kind: "gift-card-reconciliation",
-        observedAt,
-        matched,
-        conflicts: findings.length - matched,
-        complete: !input.after && !next,
-      } as const,
-    };
+      rows,
+      limit,
+      input.after,
+    );
   });
 }

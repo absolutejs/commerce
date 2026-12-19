@@ -72,6 +72,39 @@ webhooks are verified before persistence, deduplicated by provider event id,
 and transactionally record payment after checking the tenant, installation,
 session, amount, and currency. Only allocated orders enter fulfillment.
 
+### Migrating loyalty in beta.73
+
+Stop every legacy points writer and referral job before upgrading. Back up and reconcile the email balances and historical rewards. Generate and review the Drizzle migration for `commerce_loyalty_accounts`, `commerce_loyalty_ledger`, their indexes and the nullable `commerce_checkout_intents.loyalty` snapshot. Keep the original `loyalty` table read-only. The legacy `Loyalty` and `NewLoyalty` types describe that archive. Use a transaction-capable PostgreSQL driver.
+
+Resolve each old email to one verified merchant, currency and stable customer identity before opening enrollment. Call `assignLoyalty(db, { ...customer, legacyEmail, expectedPoints, referralCode })` once. Conflicting or ambiguous rows require private reconciliation. Old referral links retire and migrated customers cannot be newly referred. Settle pre-upgrade purchases and refunds manually. They have no reward snapshot.
+
+```ts
+// Server only. Import helpers from @absolutejs/commerce/drizzle.
+const customer = { ownerKey, currency: "USD", customerId: session.user.id };
+await ensureLoyalty(db, { ...customer, referralCode: freshCode, referredBy });
+const account = await getLoyalty(db, customer);
+await payments.checkout(cart, {
+  customerId: customer.customerId,
+  unitCents: 100,
+  pointsPerUnit: 2,
+  referralPoints: 50,
+});
+const card = await redeemLoyalty(db, {
+  ...customer,
+  points: 100,
+  creditCents: 500,
+  idempotencyKey,
+});
+```
+
+The example rates are merchant policy. Derive the account, earn rates and conversion amounts on the server. Never forward arbitrary request data as the second checkout argument or the redemption options. Enforce verified signups, rate limits, merchant eligibility and protections against multiple identities at the host. Keep the value earned per unit below the spend required, including purchases funded by reward cards. Return the bearer code only to the authenticated beneficiary.
+
+Replace email arguments to `getLoyalty` and `ensureLoyalty` with scoped options. Use `listLoyalty(db, { ownerKey, currency, limit })` for authorized operators. Enrollment accepts one existing in-scope referral code once. This replaces `setReferredBy` and `getLoyaltyByReferralCode`. Remove `addLoyaltyPoints` callbacks. Checkout locks the policy for retries and credits whole units of post-discount spend including captured gift cards when fulfillment is queued. The first positive settled order at that stage consumes referral eligibility permanently. A full refund reverses the bonus. Replace `spendLoyaltyPoints` plus independent issuance with `redeemLoyalty`. A stable per-account key returns the original card on replay.
+
+Confirmed Commerce refunds recalculate points on cumulative remaining spend. Each shortfall freezes new redemption on the affected account. Use `reviewLoyalty(db, { ownerKey, limit: 25 })` and pass the last ID as `after` until empty. Authorized operators call `resolveLoyaltyReview(db, { ...customer, reviewId, expectedShortfall, operatorId, resolution: "recover" })` to debit subsequently earned points, or explicitly choose `"waive"`. Already issued cards stay valid. Reconcile external refunds and disputes separately.
+
+Use `auditLoyalty(db, { ownerKey })` and follow `after: page.next` to null. Only save `page.evidence` for Doctor. It checks balances against journal sums, openings and pending reviews. It cannot establish historical entitlement.
+
 ### Migrating gift cards and store credit in beta.72
 
 This is a breaking beta. Pause old writers and drain refund workers before switching. Back up and reconcile existing balances and outstanding refunds. Apply a reviewed Drizzle migration from `commerceDrizzleSchema` including the generated unique card ID, owner and currency, gift card ledger and holds, order credit and action amount columns. Replace the old order/type unique index with the cancellation and return indexes. Review any duplicate case IDs first. Resume only after all writers use the new helpers. A legacy balance cannot be spent until an operator assigns it.
