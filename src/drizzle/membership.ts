@@ -1,5 +1,6 @@
 import { and, eq, gt, inArray } from "drizzle-orm";
 import {
+  commerceMembershipCollections as collections,
   commerceMembershipChanges as changes,
   commerceMembershipAccounts as accounts,
   commerceMembershipInvoices as invoices,
@@ -17,6 +18,7 @@ export type MembershipScope = {
   planId: string;
 };
 export type MembershipBinding = MembershipScope & {
+  renewal: RenewalLimit;
   provider: string;
   subscriptionId: string;
   providerCustomerId: string;
@@ -26,6 +28,7 @@ export type MembershipBinding = MembershipScope & {
   graceMs?: number;
 };
 export type MembershipProof = {
+  guardId?: string;
   subscriptionId: string;
   providerCustomerId: string;
   priceId: string;
@@ -122,7 +125,428 @@ async function load(db: CommerceDb, s: MembershipScope) {
   await installation(db, s, a.provider);
   return a;
 }
-export async function bindMembership(db: CommerceDb, s: MembershipBinding) {
+export type RenewalLimit = { maximum: number; currency: string };
+export type MembershipOperator = {
+  operatorId: string;
+  reason: string;
+  at: number;
+};
+export type MembershipAuthorization = {
+  operatorId: string;
+  reason: string;
+  authorize: (
+    request: MembershipScope & {
+      action: "upgrade" | "override";
+      reference: string;
+      operatorId: string;
+      reason: string;
+      amount: number;
+      currency: string;
+    },
+  ) => Promise<boolean>;
+};
+export type RenewalGuard = {
+  limit: RenewalLimit;
+  from: number | null;
+  itemKey?: string;
+  window?: { id: string; until: number };
+};
+type Identity = {
+  subscriptionId: string;
+  providerCustomerId: string;
+  guardId: string;
+};
+type Enrollment = Identity & { priceId: string; currency: string };
+type Cycle = Enrollment & {
+  start: number;
+  itemKey?: string;
+  scheduleId?: string;
+};
+export type RenewalSnapshot = MembershipQuote & {
+  invoiceId: string;
+  start: number;
+  end: number;
+};
+export type RenewalProvider = {
+  armRenewals: (
+    r: Enrollment,
+  ) => Promise<{ guardId: string; from: number; itemKey?: string }>;
+  restoreRenewals: (r: Identity) => Promise<void>;
+  inspectRenewal: (r: Cycle) => Promise<
+    | (RenewalSnapshot & {
+        status: "draft" | "open" | "paid";
+        failed?: boolean;
+        automatic: boolean;
+      })
+    | null
+  >;
+  advanceRenewal: (
+    r: Cycle,
+    s: RenewalSnapshot,
+    step: "finalize" | "release",
+  ) => Promise<void>;
+};
+function validateLimit(l: RenewalLimit) {
+  check(
+    l &&
+      Number.isInteger(l.maximum) &&
+      l.maximum >= 0 &&
+      l.maximum <= 2147483647 &&
+      /^[a-z]{3}$/.test(l.currency),
+  );
+}
+function identity(a: Account) {
+  return {
+    guardId: a.id,
+    subscriptionId: a.subscription_id,
+    providerCustomerId: a.provider_customer_id,
+  };
+}
+async function operator(
+  s: MembershipScope,
+  auth: MembershipAuthorization | undefined,
+  action: "upgrade" | "override",
+  reference: string,
+  amount: number,
+  currency: string,
+) {
+  check(auth);
+  const operatorId = key(auth.operatorId),
+    reason = key(auth.reason);
+  check(
+    (await auth.authorize({
+      ownerKey: s.ownerKey,
+      installationId: s.installationId,
+      customerId: s.customerId,
+      planId: s.planId,
+      action,
+      reference,
+      operatorId,
+      reason,
+      amount,
+      currency,
+    })) === true,
+  );
+  return { operatorId, reason, at: Date.now() };
+}
+function ready(a: Account) {
+  const g = a.renewal_guard;
+  check(g && g.from && !g.window);
+  return g;
+}
+export async function enrollMembershipRenewals(
+  db: CommerceDb,
+  s: MembershipScope,
+  limit: RenewalLimit,
+  provider: Pick<RenewalProvider, "armRenewals">,
+) {
+  validateLimit(limit);
+  const a = await load(db, s);
+  const prepared = await db.transaction(async (tx) => {
+    const [row] = await tx
+      .select()
+      .from(accounts)
+      .where(eq(accounts.id, a.id))
+      .for("update");
+    check(row && row.plan_id === a.plan_id);
+    if (row.renewal_guard) {
+      const g = row.renewal_guard;
+      check(
+        g.limit.maximum === limit.maximum &&
+          g.limit.currency === limit.currency &&
+          !g.window,
+      );
+      return g;
+    }
+    check(!(await pendingChange(tx, row)));
+    const g = { limit, from: null };
+    await tx
+      .update(accounts)
+      .set({ renewal_guard: g })
+      .where(eq(accounts.id, a.id));
+    return g;
+  });
+  if (prepared.from) return a.id;
+  const result = await provider.armRenewals({
+    ...identity(a),
+    priceId: a.price_id,
+    currency: limit.currency,
+  });
+  check(
+    result.guardId === a.id && instant(result.from) && result.from > Date.now(),
+  );
+  await db.transaction(async (tx) => {
+    const [row] = await tx
+      .select()
+      .from(accounts)
+      .where(eq(accounts.id, a.id))
+      .for("update");
+    check(row?.renewal_guard && row.plan_id === a.plan_id);
+    if (!row.renewal_guard.from)
+      await tx
+        .update(accounts)
+        .set({
+          renewal_guard: { limit, from: result.from, itemKey: result.itemKey },
+        })
+        .where(eq(accounts.id, a.id));
+  });
+  return a.id;
+}
+async function restoreWindow(
+  db: CommerceDb,
+  a: Account,
+  provider: Pick<RenewalProvider, "restoreRenewals">,
+) {
+  const g = a.renewal_guard;
+  check(g?.window);
+  await provider.restoreRenewals(identity(a));
+  await db.transaction(async (tx) => {
+    const [current] = await tx
+      .select()
+      .from(accounts)
+      .where(eq(accounts.id, a.id))
+      .for("update");
+    if (current?.renewal_guard?.window?.id === g.window!.id)
+      await tx
+        .update(accounts)
+        .set({ renewal_guard: { ...current.renewal_guard, window: undefined } })
+        .where(eq(accounts.id, a.id));
+  });
+}
+function matchesSnapshot(x: RenewalSnapshot, y: RenewalSnapshot) {
+  return (
+    x.invoiceId === y.invoiceId &&
+    x.start === y.start &&
+    x.end === y.end &&
+    samePrice(x, y)
+  );
+}
+async function collection(db: CommerceDb, a: Account, start: number) {
+  const [row] = await db
+    .select()
+    .from(collections)
+    .where(
+      and(
+        eq(collections.account_id, a.id),
+        eq(collections.period_start, start),
+      ),
+    );
+  return row;
+}
+export async function processMembershipRenewal(
+  db: CommerceDb,
+  s: MembershipScope,
+  services: RenewalProvider & MembershipServices,
+  override?: MembershipAuthorization & { expected: RenewalSnapshot },
+) {
+  let a = await load(db, s);
+  const window = a.renewal_guard?.window;
+  if (window) {
+    if (window.until > Date.now()) return { status: "maintenance" } as const;
+    await restoreWindow(db, a, services);
+    a = await load(db, s);
+  }
+  const g = ready(a);
+  const st = a.state;
+  if (st?.status === "cancelled") return { status: "cancelled" } as const;
+  const start = Math.max(g.from!, st?.end ?? 0);
+  const pending = await pendingChange(db, a);
+  if (
+    pending &&
+    (pending.status !== "submitted" ||
+      pending.proposal.request.kind !== "downgrade")
+  ) {
+    if (pending.status === "submitted")
+      await reconcileMembership(db, s, services);
+    return { status: "change_pending" } as const;
+  }
+  if (start > Date.now()) {
+    if (!st || a.synced_revision !== a.revision)
+      await reconcileMembership(db, s, services);
+    return { status: "waiting" } as const;
+  }
+  const limit = pending?.proposal.target.renewal ?? g.limit;
+  validateLimit(limit);
+  if (pending)
+    check(pending.reference && pending.proposal.request.end === start);
+  const ceiling = Math.min(
+    limit.maximum,
+    pending?.proposal.quote.amount ?? limit.maximum,
+  );
+  const cycle = {
+    ...identity(a),
+    start,
+    currency: limit.currency,
+    itemKey: g.itemKey,
+    priceId: pending?.proposal.target.priceId ?? a.price_id,
+    scheduleId: pending?.reference ?? undefined,
+  };
+  for (let pass = 0; pass < 3; pass++) {
+    const result = await services.inspectRenewal(cycle);
+    if (!result) return { status: "review" } as const;
+    const { status, automatic, failed, ...snapshot } = result;
+    check(
+      key(snapshot.invoiceId) &&
+        snapshot.start === start &&
+        instant(snapshot.end) &&
+        snapshot.end > start &&
+        snapshot.end > Date.now() &&
+        snapshot.currency === limit.currency &&
+        snapshot.itemKey === g.itemKey &&
+        Number.isSafeInteger(snapshot.amount) &&
+        snapshot.amount >= 0,
+    );
+    const excess = snapshot.amount > ceiling;
+    const consent =
+      excess && override && matchesSnapshot(override.expected, snapshot)
+        ? await operator(
+            s,
+            override,
+            "override",
+            snapshot.invoiceId,
+            snapshot.amount,
+            snapshot.currency,
+          )
+        : null;
+    const decision = await db.transaction(async (tx) => {
+      const [locked] = await tx
+        .select()
+        .from(accounts)
+        .where(eq(accounts.id, a.id))
+        .for("update");
+      check(
+        locked &&
+          locked.revision === a.revision &&
+          locked.plan_id === a.plan_id &&
+          ready(locked).from === g.from,
+      );
+      check((await pendingChange(tx, locked))?.id === pending?.id);
+      const row = await collection(tx, a, start);
+      check(!row || row.invoice_id === snapshot.invoiceId);
+      const prior =
+        row && matchesSnapshot(row.snapshot, snapshot) ? row.operator : null;
+      const approval = prior ?? consent;
+      if (row?.status === "authorized" || row?.status === "released") {
+        check(
+          matchesSnapshot(row.snapshot, snapshot) &&
+            status !== "draft" &&
+            (row.status !== "released" || automatic || status === "paid"),
+        );
+        return "authorized";
+      }
+      check(
+        automatic === false &&
+          (status !== "paid" ||
+            (snapshot.amount === 0 && row?.status === "finalizing")),
+      );
+      const step =
+        excess && !approval
+          ? "blocked"
+          : status === "draft"
+            ? "finalizing"
+            : "authorized";
+      const history = row?.overrides ?? [];
+      const data = {
+        status: step,
+        operator: approval,
+        ceiling,
+        snapshot,
+        overrides:
+          consent && !prior
+            ? [...history, { snapshot, operator: consent }]
+            : history,
+      };
+      if (row)
+        await tx
+          .update(collections)
+          .set(data)
+          .where(eq(collections.id, row.id));
+      else
+        await tx.insert(collections).values({
+          ...data,
+          account_id: a.id,
+          installation_id: a.installation_id,
+          period_start: start,
+          invoice_id: snapshot.invoiceId,
+        });
+      return step;
+    });
+    if (decision === "blocked")
+      return { status: "blocked", snapshot, ceiling } as const;
+    if (status === "paid" || automatic) {
+      check(decision === "authorized");
+      await db
+        .update(collections)
+        .set({ status: "released" })
+        .where(
+          and(
+            eq(collections.account_id, a.id),
+            eq(collections.invoice_id, snapshot.invoiceId),
+          ),
+        );
+      if (status === "paid" || failed)
+        await reconcileMembership(db, s, services);
+      return {
+        status: status === "paid" ? "paid" : "released",
+        snapshot,
+      } as const;
+    }
+    await services.advanceRenewal(
+      cycle,
+      snapshot,
+      status === "draft" ? "finalize" : "release",
+    );
+  }
+  throw Error("Renewal requires fresh inspection");
+}
+export async function runMembershipRenewals(
+  db: CommerceDb,
+  page: BalancePage,
+  resolve: (
+    installationId: string,
+    provider: string,
+  ) => Promise<RenewalProvider & MembershipServices>,
+) {
+  const limit = auditLimit(page);
+  const rows = await db
+    .select()
+    .from(accounts)
+    .where(
+      and(
+        eq(accounts.owner_key, page.ownerKey),
+        page.after ? gt(accounts.id, page.after) : undefined,
+      ),
+    )
+    .orderBy(accounts.id)
+    .limit(limit + 1);
+  const findings = [];
+  for (const row of rows.slice(0, limit)) {
+    try {
+      const result = await processMembershipRenewal(
+        db,
+        {
+          ownerKey: row.owner_key,
+          installationId: row.installation_id,
+          customerId: row.customer_id,
+          planId: row.plan_id,
+        },
+        await resolve(row.installation_id, row.provider),
+      );
+      findings.push({ id: row.id, ...result });
+    } catch {
+      findings.push({ id: row.id, status: "review" as const });
+    }
+  }
+  return { findings, next: rows.length > limit ? rows[limit - 1]!.id : null };
+}
+
+export async function bindMembership(
+  db: CommerceDb,
+  s: MembershipBinding,
+  provider: Pick<RenewalProvider, "armRenewals">,
+) {
+  validateLimit(s.renewal);
+  check(provider?.armRenewals);
   const grace = s.graceMs ?? 0,
     allowance = s.allowance ?? 0;
   scope(s);
@@ -133,7 +557,7 @@ export async function bindMembership(db: CommerceDb, s: MembershipBinding) {
       Number.isSafeInteger(allowance) &&
       allowance >= 0,
   );
-  return db.transaction(async (tx) => {
+  await db.transaction(async (tx) => {
     await installation(tx, s, key(s.provider));
     const [old] = await tx
       .select()
@@ -145,6 +569,7 @@ export async function bindMembership(db: CommerceDb, s: MembershipBinding) {
     const [a] = await tx
       .insert(accounts)
       .values({
+        renewal_guard: { limit: s.renewal, from: null },
         owner_key: s.ownerKey,
         installation_id: s.installationId,
         customer_id: s.customerId,
@@ -160,14 +585,18 @@ export async function bindMembership(db: CommerceDb, s: MembershipBinding) {
       .returning();
     return a!.id;
   });
+  return enrollMembershipRenewals(db, s, s.renewal, provider);
 }
 export type MembershipTarget = {
+  renewal: RenewalLimit;
   planId: string;
   priceId: string;
   allowance: number;
   kind: "upgrade" | "downgrade";
 };
 export type MembershipChangeRequest = {
+  guardId: string;
+  windowUntil?: number;
   changeId: string;
   subscriptionId: string;
   providerCustomerId: string;
@@ -188,7 +617,10 @@ export type MembershipQuote = {
   discount?: number;
   itemKey?: string;
 };
-export type MembershipPlanProvider = {
+export type MembershipPlanProvider = Pick<
+  RenewalProvider,
+  "restoreRenewals"
+> & {
   previewPlanChange: (
     request: MembershipChangeRequest,
   ) => Promise<MembershipQuote>;
@@ -219,6 +651,7 @@ async function pendingChange(db: CommerceDb, a: Account) {
   return row;
 }
 function eligible(a: Account, now: number) {
+  ready(a);
   const st = a.state;
   check(
     (st?.status === "paid" || st?.status === "discounted") &&
@@ -268,7 +701,10 @@ export async function previewMembershipChange(
     .from(accounts)
     .where(scope({ ...s, planId: target.planId }));
   check(!taken);
+  validateLimit(target.renewal);
+  check(target.renewal.currency === ready(a).limit.currency);
   const request: MembershipChangeRequest = {
+    guardId: a.id,
     changeId: crypto.randomUUID(),
     subscriptionId: a.subscription_id,
     providerCustomerId: a.provider_customer_id,
@@ -295,6 +731,11 @@ export async function previewMembershipChange(
           quote.membershipAmount <= quote.amount)) &&
       /^[a-z]{3}$/.test(quote.currency),
   );
+  check(
+    quote.currency === target.renewal.currency &&
+      quote.itemKey === ready(a).itemKey &&
+      (target.kind !== "downgrade" || target.renewal.maximum >= quote.amount),
+  );
   const expiresAt = Math.min(now + 300000, st.end);
   check(Date.now() < expiresAt);
   await db.insert(changes).values({
@@ -313,6 +754,7 @@ export async function previewMembershipChange(
   });
   return {
     ...quote,
+    renewal: target.renewal,
     expiresAt,
     changeId: request.changeId,
     effectiveAt: request.effectiveAt,
@@ -323,10 +765,36 @@ export async function previewMembershipChange(
 export async function confirmMembershipChange(
   db: CommerceDb,
   s: MembershipScope,
-  approval: MembershipQuote & { changeId: string; effectiveAt: number },
+  approval: MembershipQuote & {
+    changeId: string;
+    effectiveAt: number;
+    renewal: RenewalLimit;
+  },
   provider: MembershipPlanProvider,
+  auth?: MembershipAuthorization,
 ) {
   const a = await load(db, s);
+  validateLimit(approval.renewal);
+  const [proposal] = await db
+    .select()
+    .from(changes)
+    .where(
+      and(eq(changes.account_id, a.id), eq(changes.id, key(approval.changeId))),
+    );
+  check(proposal);
+  const op =
+    proposal.proposal.request.kind === "upgrade" &&
+    proposal.status !== "submitted" &&
+    proposal.status !== "applied"
+      ? await operator(
+          s,
+          auth,
+          "upgrade",
+          approval.changeId,
+          approval.amount,
+          approval.currency,
+        )
+      : null;
   const row = await db.transaction(async (tx) => {
     const [locked] = await tx
       .select()
@@ -346,7 +814,9 @@ export async function confirmMembershipChange(
     check(locked && row && locked.plan_id === s.planId);
     const p = row.proposal;
     check(
-      samePrice(p.quote, approval) &&
+      p.target.renewal.maximum === approval.renewal.maximum &&
+        p.target.renewal.currency === approval.renewal.currency &&
+        samePrice(p.quote, approval) &&
         p.request.effectiveAt === approval.effectiveAt,
     );
     if (row.status === "submitted" || row.status === "applied") return row;
@@ -360,15 +830,36 @@ export async function confirmMembershipChange(
     check(!taken);
     const pending = await pendingChange(tx, locked);
     check(!pending || pending.id === row.id);
+    if (op) {
+      check(p.request.end - Date.now() >= 86400000 && row.status === "quoted");
+      const until = Math.min(p.expiresAt, Date.now() + 120000);
+      await tx
+        .update(accounts)
+        .set({
+          renewal_guard: { ...ready(locked), window: { id: row.id, until } },
+        })
+        .where(eq(accounts.id, a.id));
+      p.request.windowUntil = until;
+    }
     await tx
       .update(changes)
-      .set({ status: "submitting" })
+      .set({ status: "submitting", operator: op })
       .where(eq(changes.id, row.id));
     return row;
   });
   if (row.reference) return row.reference;
   const { request, quote } = row.proposal;
-  const result = await provider.submitPlanChange(request, quote);
+  const result = await (async () => {
+    try {
+      return await provider.submitPlanChange(request, quote);
+    } finally {
+      if (op) {
+        const active = await load(db, s);
+        if (active.renewal_guard?.window?.id === row.id)
+          await restoreWindow(db, active, provider);
+      }
+    }
+  })();
   const ref = key(result.reference);
   const [saved] = await db
     .update(changes)
@@ -668,7 +1159,43 @@ export async function reconcileMembership(
       .for("update");
     check(locked && locked.plan_id === a.plan_id);
     const pending = await pendingChange(tx, locked);
-    const { state, apply } = planTransition(locked, proof, pending, Date.now());
+    let verified = pending;
+    if (proof.status !== "cancelled") {
+      const guard = ready(locked);
+      check(proof.guardId === locked.id);
+      if (
+        "start" in proof &&
+        proof.start >= guard.from! &&
+        proof.status !== "trial" &&
+        !proof.proration
+      ) {
+        const receipt = await collection(tx, locked, proof.start);
+        check(
+          receipt &&
+            ["authorized", "released"].includes(receipt.status) &&
+            receipt.invoice_id === proof.invoiceId &&
+            receipt.snapshot.end === proof.end &&
+            proof.renewal &&
+            samePrice(receipt.snapshot, proof.renewal),
+        );
+        if (receipt.status === "authorized")
+          await tx
+            .update(collections)
+            .set({ status: "released" })
+            .where(eq(collections.id, receipt.id));
+        if (receipt.operator && pending?.proposal.request.kind === "downgrade")
+          verified = {
+            ...pending,
+            proposal: { ...pending.proposal, quote: receipt.snapshot },
+          };
+      }
+    }
+    const { state, apply } = planTransition(
+      locked,
+      proof,
+      verified,
+      Date.now(),
+    );
     if (
       apply &&
       pending?.proposal.request.kind === "upgrade" &&
@@ -716,6 +1243,7 @@ export async function reconcileMembership(
       });
     const plan = target
       ? {
+          renewal_guard: { ...ready(locked), limit: target.renewal },
           plan_id: target.planId,
           price_id: target.priceId,
           allowance: target.allowance,
@@ -779,6 +1307,19 @@ export async function auditMemberships(
         a.subscription_id,
         a.installation_id,
         a.provider,
+      );
+      const guard = ready(a);
+      check(snapshot.status === "cancelled" || snapshot.guardId === a.id);
+      const due = await collection(
+        db,
+        a,
+        Math.max(guard.from!, a.state?.end ?? 0),
+      );
+      check(
+        due
+          ? due.status === "released"
+          : snapshot.status === "cancelled" ||
+              Math.max(guard.from!, a.state?.end ?? 0) > now,
       );
       const current = transition(a, snapshot, now);
       matched =

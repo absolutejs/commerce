@@ -1460,6 +1460,7 @@ export const commerceMembershipAccounts = pgTable(
     grace_ms: bigint({ mode: "number" }).notNull(),
     revision: integer().notNull().default(0),
     synced_revision: integer().notNull().default(0),
+    renewal_guard: portableJsonb().$type<import("./membership").RenewalGuard>(),
     state: portableJsonb().$type<import("./membership").MembershipState>(),
   },
   (t) => [
@@ -1476,6 +1477,43 @@ export const commerceMembershipAccounts = pgTable(
     uniqueIndex("membership_assignment").on(t.legacy_email),
   ],
 );
+export const commerceMembershipCollections = pgTable(
+  "commerce_membership_collections",
+  {
+    id: uuid().defaultRandom().primaryKey(),
+    account_id: uuid().notNull(),
+    installation_id: uuid().notNull(),
+    invoice_id: text().notNull(),
+    period_start: bigint({ mode: "number" }).notNull(),
+    status: text().notNull(),
+    snapshot: portableJsonb()
+      .$type<import("./membership").RenewalSnapshot>()
+      .notNull(),
+    overrides: portableJsonb()
+      .$type<
+        {
+          snapshot: import("./membership").RenewalSnapshot;
+          operator: import("./membership").MembershipOperator;
+        }[]
+      >()
+      .notNull(),
+    ceiling: integer().notNull(),
+    operator:
+      portableJsonb().$type<import("./membership").MembershipOperator>(),
+    created_at: timestamp({ withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [
+    uniqueIndex("membership_collection_invoice").on(
+      t.installation_id,
+      t.invoice_id,
+    ),
+    uniqueIndex("membership_collection_period").on(
+      t.account_id,
+      t.period_start,
+    ),
+  ],
+);
+
 export const commerceMembershipChanges = pgTable(
   "commerce_membership_changes",
   {
@@ -1484,6 +1522,8 @@ export const commerceMembershipChanges = pgTable(
     installation_id: uuid().notNull(),
     status: text().notNull(),
     reference: text(),
+    operator:
+      portableJsonb().$type<import("./membership").MembershipOperator>(),
     proposal: portableJsonb()
       .$type<import("./membership").MembershipProposal>()
       .notNull(),
@@ -1721,6 +1761,7 @@ export const commerceDrizzleSchema = {
   giftContributions: commerceGiftContributions,
   giftPools: commerceGiftPools,
   memberships: commerceMemberships,
+  membershipCollections: commerceMembershipCollections,
   membershipChanges: commerceMembershipChanges,
   membershipAccounts: commerceMembershipAccounts,
   membershipInvoices: commerceMembershipInvoices,

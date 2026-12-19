@@ -564,20 +564,25 @@ Bind once from trusted server configuration and authenticated customer identity.
 
 ```ts
 const scope = { ownerKey, installationId, customerId, planId };
-const membershipId = await bindMembership(db, {
-  ...scope,
-  provider: "stripe",
-  subscriptionId,
-  providerCustomerId,
-  priceId,
-  legacyEmail, // only for an explicitly verified legacy assignment
-  allowance: 100,
-  graceMs: 0,
-});
+const membershipId = await bindMembership(
+  db,
+  {
+    ...scope,
+    provider: "stripe",
+    subscriptionId,
+    providerCustomerId,
+    priceId,
+    legacyEmail, // only for an explicitly verified legacy assignment
+    allowance: 100,
+    graceMs: 0,
+    renewal: customerApprovedLimit,
+  },
+  stripe,
+);
 // Initialize a dedicated Billing 0.21 account for membershipId with zero
 // period allowance and an earlier UTC seed before reconciling.
 const services = {
-  readSubscription: stripe.readSubscription,
+  ...stripe,
   applyCredit: (id, cmd) => ledger.execute(cmd.membershipId, id, cmd),
 };
 await reconcileMembership(db, scope, services);
@@ -603,15 +608,22 @@ const quote = await previewMembershipChange(
     planId: "pro",
     priceId: catalog.pro.priceId,
     allowance: 151,
+    renewal: customerApprovedLimit,
   },
   stripe,
 );
 // Show planId, amount in minor units, currency, effectiveAt and expiresAt.
 // In a separate authenticated confirmation handler, accept the approved quote.
-const reference = await confirmMembershipChange(db, scope, quote, stripe);
+const reference = await confirmMembershipChange(
+  db,
+  scope,
+  quote,
+  stripe,
+  operator,
+);
 // After provider settlement, on a signed event or explicit fresh reconciliation
 const result = await reconcileMembership(db, scope, {
-  readSubscription: stripe.readSubscription,
+  ...stripe,
   applyCredit: (id, command) =>
     ledger.execute(command.membershipId, id, command),
 });
@@ -627,10 +639,61 @@ If the provider response is lost, use reviewMembershipChange(db, scope, changeId
 
 ## Discounted plan changes and add-ons in beta.79
 
-Use Commerce Stripe beta.22. Keep the beta.78 tables and Billing 0.22. Drain old workers, expire unused previews and review in-flight schedules before upgrading. Older base-price previews can omit tax or add-ons. Reconcile them privately. No new tables are required. Keep verified item mappings in server configuration per installation. See the [Stripe adapter guide](https://github.com/absolutejs/commerce-adapters/tree/main/stripe#discounted-memberships-and-add-ons-in-beta22).
+Use Commerce Stripe beta.23 with Commerce beta.80. Keep the beta.78 tables and Billing 0.22. Drain old workers, expire unused previews and review in-flight schedules before upgrading. Older base-price previews can omit tax or add-ons. Reconcile them privately. No new tables are required. Keep verified item mappings in server configuration per installation. See the [Stripe adapter guide](https://github.com/absolutejs/commerce-adapters/tree/main/stripe#discounted-memberships-and-add-ons-in-beta22).
 
 Display the approved amount in minor units, currency, effective time and expiry. Where present, show membershipAmount, tax, exclusiveTax and discount. Tax includes both inclusive and exclusive amounts. Discounts already embedded in proration lines are reflected in the total and may have no separate discount amount. Preserve the complete quote including itemKey on confirmation. The key binds the item mapping, not customer identity. Authenticate each operation.
 
-An immediate change requires the same verified proration. A fully discounted upgrade grants access without additional credits. Previously earned credits keep their expiry and can still be revoked on cancellation. On a scheduled downgrade the whole verified invoice can equal or fall below the approved amount. A higher amount or changed mapping requires review. Stripe may already have collected payment before the webhook arrives. This check controls entitlements and cannot prevent or reverse collection.
+An immediate change requires the same verified proration. A fully discounted upgrade grants access without additional credits. Previously earned credits keep their expiry and can still be revoked on cancellation. On a scheduled downgrade the whole verified invoice can equal or fall below the approved amount. A higher amount or changed mapping requires review. Use the beta.80 renewal guard below before releasing a charge.
 
 Only a paid membership line qualifies for an allowance. If a coupon covers the entire plan and a storage add-on costs 200, the customer keeps access but receives no fresh service credits. The next paid period uses the verified plan allowance. Use auditMemberships with Doctor to identify drift or a blocked transition.
+
+## Guarding renewals in beta.80
+
+**Breaking migration.** Use Commerce Stripe beta.23. Stop old membership writers. Add the nullable renewal_guard JSONB column on commerce_membership_accounts, the nullable operator JSONB column on commerce_membership_changes and the commerce_membership_collections table including both unique indexes from commerceDrizzleSchema. Preserve invoice history. Resolve in-flight plan changes and previous unpaid invoices before enrollment. Expire old quotes. No worker should use an old proposal to authorize a charge.
+
+Save the customer's explicit approval for the recurring maximum in minor units and the lowercase currency. This approval is separate from the initial purchase or upgrade proration. Supply renewal on bindMembership and every target. Do not derive consent from past spending. For each existing account, run enrollMembershipRenewals(db, scope, renewal, stripe) with that approval. Existing access still follows its verified period, but unguarded memberships cannot reconcile new paid periods. Run enrollment again with identical scope and limit to recover a lost binding response. Inspect failed migrations privately. An incomplete enrollment does not prove Stripe has stopped collection.
+
+Use one trusted adapter per installation. Remove competing invoice automation and verify in Stripe test mode before rollout. The guard covers future subscription invoices after enrollment. It cannot reverse charges or control earlier invoices, external manual changes or credit balances applied by Stripe. It does not guard the initial checkout payment.
+
+### Schedule the worker
+
+Run this server-side for each merchant on a frequent schedule, for example every minute. Finish every page, monitor elapsed time, alert on stalled runs and inspect blocked, change_pending or review findings privately. Polling is required even when webhooks are configured. Stripe can omit notifications while collection is paused.
+
+```ts
+const resolve = async (installationId, provider) => ({
+  ...(await adapterFor(ownerKey, installationId, provider)),
+  applyCredit: (id, cmd) => ledger.execute(cmd.membershipId, id, cmd),
+});
+let after;
+do {
+  const page = await runMembershipRenewals(
+    db,
+    { ownerKey, after, limit: 25 },
+    resolve,
+  );
+  await recordPrivateFindings(page.findings);
+  after = page.next ?? undefined;
+} while (after);
+```
+
+New invoices stay in draft while the worker is offline. Commerce checks the full mapped invoice and period. It finalizes eligible drafts with automatic advancement off and checks the final amount again. A downgrade also uses the lower of the accepted renewal quote and the recurring maximum. Only that verified invoice is released for Stripe collection and retries. A release is not a payment. Only a live paid or fully discounted invoice can advance access. Continue signed event reconciliation. If an outage spans multiple billing cycles, review missed invoices directly before resuming. There is no automatic back-charge.
+
+### Operator exceptions
+
+An override applies once to the exact blocked snapshot. An increase during finalization requires another review. The recurring maximum stays unchanged. Use the authenticated operator, a nonempty reason and a server-owned authorization function that checks the tenant, customer, plan, action, invoice or change ID, amount and currency. Never take an authorization decision from the client. Confirm your authority to charge before granting an exception.
+
+```ts
+const operator = {
+  operatorId: session.operatorId,
+  reason: review.reason,
+  authorize: (request) => policy.permits(session, request),
+};
+await processMembershipRenewal(db, scope, services, {
+  ...operator,
+  expected: reviewedBlockedSnapshot,
+});
+```
+
+For an immediate upgrade, pass operator as the fifth argument of confirmMembershipChange. Commerce requires at least 24 hours before renewal and records a window for one change lasting up to two minutes or quote expiry. The adapter temporarily lifts the hold, attempts the approved change and restores the hold in finally. The scheduled worker restores expired windows before resuming processing. If a crash interrupts restoration the subscription may be unpaused until recovery. Alert on these windows and restore the hold in Stripe if workers are unavailable. Review ambiguous submissions using reviewMembershipChange. Do not blindly submit again. Downgrades keep the hold in place.
+
+Use auditMemberships for read-only checks. Only the aggregate evidence belongs in Doctor. Enrollment gaps, open windows, blocked collections and provider drift require private investigation.

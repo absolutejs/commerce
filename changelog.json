@@ -7,6 +7,36 @@
 				{
 					"kind": "breaking",
 					"migration": {
+						"instruction": "Apply the renewal guard migration, enroll existing accounts with customer-approved limits, schedule the worker and use Commerce Stripe beta.23",
+						"manual": true
+					},
+					"summary": "Hold subscription renewals until a verified invoice is approved for collection",
+					"symbols": [
+						"commerceDrizzleSchema",
+						"commerceMembershipAccounts",
+						"commerceMembershipChanges",
+						"MembershipBinding",
+						"MembershipProof",
+						"MembershipTarget",
+						"MembershipChangeRequest",
+						"MembershipPlanProvider",
+						"bindMembership",
+						"previewMembershipChange",
+						"confirmMembershipChange",
+						"reviewMembershipChange",
+						"reconcileMembership",
+						"reconcileMembershipEvent"
+					]
+				}
+			],
+			"date": "2026-12-19",
+			"version": "0.40.1-beta.80"
+		},
+		{
+			"changes": [
+				{
+					"kind": "breaking",
+					"migration": {
 						"instruction": "Upgrade the Stripe adapter to beta.22 and refresh old previews as described in the migration guide",
 						"manual": true
 					},
