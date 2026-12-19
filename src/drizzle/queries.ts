@@ -379,57 +379,6 @@ export const setGiftPoolStatus = async (
   return pool;
 };
 
-// ---- Memberships (subscriptions) ----
-
-export const upsertMembership = async (
-  db: CommerceDb,
-  membership: NewMembership,
-) => {
-  const [saved] = await db
-    .insert(commerceMemberships)
-    .values(membership)
-    .onConflictDoUpdate({
-      set: {
-        status: membership.status,
-        subscription_id: membership.subscription_id,
-      },
-      target: commerceMemberships.email,
-    })
-    .returning();
-
-  return saved;
-};
-
-export const listMemberships = (db: CommerceDb) =>
-  db
-    .select()
-    .from(commerceMemberships)
-    .orderBy(desc(commerceMemberships.created_at));
-
-export const getMembership = async (db: CommerceDb, email: string) => {
-  const [row] = await db
-    .select()
-    .from(commerceMemberships)
-    .where(eq(commerceMemberships.email, email))
-    .limit(1);
-
-  return row ?? null;
-};
-
-export const setMembershipStatus = async (
-  db: CommerceDb,
-  email: string,
-  status: string,
-) => {
-  const [row] = await db
-    .update(commerceMemberships)
-    .set({ status })
-    .where(eq(commerceMemberships.email, email))
-    .returning();
-
-  return row;
-};
-
 export {
   ensureLoyalty,
   assignLoyalty,

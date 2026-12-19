@@ -5,6 +5,27 @@
 		{
 			"changes": [
 				{
+					"kind": "breaking",
+					"migration": {
+						"instruction": "Migrate memberships explicitly using bindMembership and reconcileMembership per README before enabling scoped access",
+						"manual": true
+					},
+					"summary": "Replace email status writes with provider-verified membership scopes and expiring subscription allowances",
+					"symbols": [
+						"getMembership",
+						"upsertMembership",
+						"listMemberships",
+						"setMembershipStatus",
+						"commerceDrizzleSchema"
+					]
+				}
+			],
+			"date": "2026-12-19",
+			"version": "0.40.1-beta.77"
+		},
+		{
+			"changes": [
+				{
 					"kind": "changed",
 					"summary": "Match verified disputes to one payment and installation and block fulfillment recovery under dispute.",
 					"symbols": [

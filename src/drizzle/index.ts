@@ -1443,6 +1443,55 @@ export const commerceMemberships = pgTable("memberships", {
   subscription_id: varchar({ length: 255 }),
 });
 
+export const commerceMembershipAccounts = pgTable(
+  "commerce_membership_accounts",
+  {
+    id: uuid().defaultRandom().primaryKey(),
+    owner_key: varchar({ length: 160 }).notNull(),
+    installation_id: uuid().notNull(),
+    customer_id: text().notNull(),
+    plan_id: text().notNull(),
+    provider: text().notNull(),
+    subscription_id: text().notNull(),
+    provider_customer_id: text().notNull(),
+    price_id: text().notNull(),
+    legacy_email: text(),
+    allowance: integer().notNull(),
+    grace_ms: bigint({ mode: "number" }).notNull(),
+    revision: integer().notNull().default(0),
+    synced_revision: integer().notNull().default(0),
+    state: portableJsonb().$type<import("./membership").MembershipState>(),
+  },
+  (t) => [
+    uniqueIndex("membership_scope").on(
+      t.owner_key,
+      t.installation_id,
+      t.customer_id,
+      t.plan_id,
+    ),
+    uniqueIndex("membership_subscription").on(
+      t.installation_id,
+      t.subscription_id,
+    ),
+    uniqueIndex("membership_assignment").on(t.legacy_email),
+  ],
+);
+export const commerceMembershipInvoices = pgTable(
+  "commerce_membership_invoices",
+  {
+    id: uuid().defaultRandom().primaryKey(),
+    account_id: uuid().notNull(),
+    installation_id: uuid().notNull(),
+    invoice_id: text().notNull(),
+    period_start: bigint({ mode: "number" }).notNull(),
+    period_end: bigint({ mode: "number" }).notNull(),
+  },
+  (t) => [
+    uniqueIndex("membership_invoice").on(t.installation_id, t.invoice_id),
+    uniqueIndex("membership_period").on(t.account_id, t.period_start),
+  ],
+);
+
 export const commerceLoyaltyAccounts = pgTable(
   "commerce_loyalty_accounts",
   {
@@ -1652,6 +1701,8 @@ export const commerceDrizzleSchema = {
   giftContributions: commerceGiftContributions,
   giftPools: commerceGiftPools,
   memberships: commerceMemberships,
+  membershipAccounts: commerceMembershipAccounts,
+  membershipInvoices: commerceMembershipInvoices,
   groupOrders: commerceGroupOrders,
   groupStores: commerceGroupStores,
   inventory: commerceInventory,
@@ -1683,6 +1734,7 @@ export const commerceDrizzleSchema = {
 };
 
 export * from "./queries";
+export * from "./membership";
 export * from "./catalogQueries";
 export * from "./storefrontMerchandising";
 export * from "./storefrontPayments";

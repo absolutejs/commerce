@@ -555,3 +555,35 @@ Run `audit({ownerKey, limit: 10})` and continue with `after: page.next` until nu
 **Retry behavior changed.** Use `retry(ownerKey,jobId)` only for a pre-submission failure. A retained request with an installation, or any stored provider result, prevents a fresh submission. A worker that loses its lease cannot write a late result. Existing retry jobs with ambiguous submissions query the provider. Never reset the stored request or change the merchant order ID to bypass this check.
 
 For an independently verified order, enable `allowRecovery` in a separate operator service. Authenticate the operator and pass `ownerKey`, `jobId`, `operatorId`, `expectedExternalOrderId` and `expectedProviderOrderId` to `recover`. It reads the supplier again, checks both IDs, and updates the job, order and event transactionally. It retains the operator and time on the job result. It never creates another provider order. Without authoritative confirmation keep the job quarantined. A missing provider ID needs a provider implementing `getOrderByExternalId`, such as CustomCat or Dubow. Verify carrier labels and procurement receipts separately before any additional purchase.
+
+## Migrating memberships in beta.77
+
+Stop email-based writers and revoke access derived from the legacy table. Apply the additive Drizzle migration for commerce_membership_accounts and commerce_membership_invoices including all unique indexes. Keep memberships as an archive. Resolve duplicate or absent legacy subscription IDs manually with provider evidence before assignment. Replace upsertMembership and setMembershipStatus with bindMembership followed by reconcileMembership. Replace email reads and listMemberships with scoped getMembership and operator-only queries over commerceMembershipAccounts. Historical status never grants access.
+
+Bind once from trusted server configuration and authenticated customer identity. Use a single provider installation per provider account, one subscription per customer and plan, a fixed recurring price and a verified provider customer. Select the reader by trusted installation. Route only signed subscription notifications to the binding through reconcileMembershipEvent. Retry errors with a fresh lookup and reconcile periodically for missing webhooks. Provider scheduling and retries stay with the provider. Unexpected prices, overlapping invoices, and terminal subscription changes require review. Issue a new plan identity for a replacement contract after terminal cancellation.
+
+```ts
+const scope = { ownerKey, installationId, customerId, planId };
+const membershipId = await bindMembership(db, {
+  ...scope,
+  provider: "stripe",
+  subscriptionId,
+  providerCustomerId,
+  priceId,
+  legacyEmail, // only for an explicitly verified legacy assignment
+  allowance: 100,
+  graceMs: 0,
+});
+// Initialize a dedicated Billing 0.21 account for membershipId with zero
+// period allowance and an earlier UTC seed before reconciling.
+const services = {
+  readSubscription: stripe.readSubscription,
+  applyCredit: (id, cmd) => ledger.execute(cmd.membershipId, id, cmd),
+};
+await reconcileMembership(db, scope, services);
+const { active, creditPending } = await getMembership(db, scope);
+```
+
+Authorize portal access only while active. Block period spending during creditPending and retry syncMembershipCredit with the same ledger. Omit allowance and applyCredit when credits are disabled. Paid periods grant once. Verified trials and fully discounted invoices grant time only. A failed renewal keeps access until paid-through plus optional graceMs (default zero, maximum 365 days). Grace never extends credits. A scheduled cancellation caps access at the verified cutoff. Immediate cancellation revokes remaining period funds. Reservations already made may settle. Purchased and promotional funds remain independent.
+
+Run auditMemberships(db, { ownerKey }, services) for read-only provider comparison and pending delivery checks. Follow next with after. Keep findings private. Export only evidence to Doctor. Review unassigned legacy rows separately.

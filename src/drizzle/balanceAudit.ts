@@ -22,6 +22,7 @@ export function auditPage<
     | "gift-card-reconciliation"
     | "loyalty-reconciliation"
     | "return-reconciliation"
+    | "membership-reconciliation"
     | "dispute-reconciliation",
 >(
   kind: K,

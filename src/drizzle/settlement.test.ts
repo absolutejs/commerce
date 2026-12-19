@@ -35,6 +35,9 @@ async function setup(
     schema.commerceStorefrontCaseMessages,
     schema.commerceStorefrontCaseEscalations,
     schema.commerceStorefrontCaseEvents,
+    schema.commerceMemberships,
+    schema.commerceMembershipAccounts,
+    schema.commerceMembershipInvoices,
     schema.commerceLoyalty,
     schema.commerceLoyaltyAccounts,
     schema.commerceLoyaltyLedger,
@@ -714,6 +717,7 @@ if (process.env.COMMERCE_TEST_PG_SOCKET)
     discountScenario,
     giftScenario,
     loyaltyScenario,
+    membershipScenario,
     disputeScenario,
   ])
     test(
@@ -2437,4 +2441,126 @@ async function disputeScenario({
   });
   expect(await points()).toBe(10);
   expect((await audit()).evidence.conflicts).toBe(0);
+}
+
+test("membership reconciliation", () => fixture(membershipScenario), 30000);
+async function membershipScenario({
+  db,
+  ownerKey,
+  installationId,
+}: Awaited<ReturnType<typeof setup>>) {
+  const s = { ownerKey, installationId, customerId: "customer", planId: "pro" };
+  const remote = {
+    subscriptionId: "sub",
+    providerCustomerId: "cus",
+    priceId: "price",
+  };
+  const binding = {
+    ...s,
+    ...remote,
+    provider: "stripe",
+    allowance: 50,
+    graceMs: 600000,
+  };
+  await db
+    .insert(schema.commerceMemberships)
+    .values({ email: "old@example.org", subscription_id: "sub" });
+  await expect(schema.bindMembership(db, binding)).rejects.toThrow();
+  await schema.bindMembership(db, {
+    ...binding,
+    legacyEmail: "old@example.org",
+  });
+  await expect(
+    schema.bindMembership(db, {
+      ...binding,
+      legacyEmail: "old@example.org",
+      customerId: "other",
+    }),
+  ).rejects.toThrow();
+  expect((await schema.getMembership(db, s)).active).toBe(false);
+  await expect(
+    schema.getMembership(db, { ...s, ownerKey: "foreign" }),
+  ).rejects.toThrow();
+  const now = Date.now();
+  const trial = {
+    ...remote,
+    cancelAt: null,
+    status: "trial" as const,
+    start: now - 800000,
+    end: now + 50000,
+  };
+  let proof: schema.MembershipProof = trial;
+  const readSubscription = async () => proof;
+  const commands = new Map<string, schema.MembershipCredit>();
+  const applyCredit = async (id: string, c: schema.MembershipCredit) => {
+    commands.set(id, c);
+  };
+  const run = () =>
+    schema.reconcileMembership(db, s, { readSubscription, applyCredit });
+  expect((await run()).active).toBe(true);
+  proof = {
+    ...trial,
+    status: "discounted",
+    invoiceId: "free",
+    end: now - 300000,
+  };
+  expect((await run()).active).toBe(false);
+  expect(commands.size).toBe(0);
+  const paid = {
+    ...trial,
+    status: "paid" as const,
+    invoiceId: "one",
+    start: now - 300000,
+    end: now - 100000,
+  };
+  proof = paid;
+  await Promise.all(Array.from({ length: 8 }, run));
+  expect(commands.size).toBe(1);
+  proof = { ...remote, status: "failed", cancelAt: null };
+  expect((await run()).through).toBe(paid.end + 600000);
+  expect((await run()).active).toBe(true);
+  expect(commands.size).toBe(1);
+  const renewed = {
+    ...paid,
+    start: paid.end,
+    end: now + 500000,
+    invoiceId: "two",
+  };
+  proof = { ...renewed, priceId: "wrong" };
+  await expect(run()).rejects.toThrow();
+  proof = { ...renewed, invoiceId: "one" };
+  await expect(run()).rejects.toThrow();
+  proof = renewed;
+  await expect(
+    schema.reconcileMembership(db, s, {
+      readSubscription,
+      applyCredit: async () => {
+        throw Error("down");
+      },
+    }),
+  ).rejects.toThrow();
+  expect(
+    (await schema.auditMemberships(db, { ownerKey }, { readSubscription }))
+      .evidence.conflicts,
+  ).toBe(1);
+  expect((await run()).creditPending).toBe(false);
+  expect(commands.size).toBe(2);
+  proof = paid;
+  await expect(run()).rejects.toThrow();
+  proof = { ...renewed, cancelAt: renewed.end };
+  expect((await run()).active).toBe(true);
+  expect(commands.size).toBe(2);
+  const audit = await schema.auditMemberships(
+    db,
+    { ownerKey },
+    { readSubscription },
+  );
+  expect(audit.evidence.matched).toBe(1);
+  expect(JSON.stringify(audit.evidence)).not.toContain("customer");
+  proof = { ...remote, status: "cancelled", cancelAt: null };
+  expect((await run()).active).toBe(false);
+  expect([...commands.values()].at(-1)?.revoked).toBe(true);
+  proof = renewed;
+  await expect(run()).rejects.toThrow();
+  expect((await schema.getMembership(db, s)).active).toBe(false);
 }
