@@ -1,7 +1,8 @@
+import { restoreGift } from "./giftCards";
 import { createHash } from "node:crypto";
 import type { FulfillmentOrder } from "../core/fulfillment";
 import type { PaymentRefund } from "../core/payment";
-import { and, asc, desc, eq, inArray, isNull, lte, or } from "drizzle-orm";
+import { gt, and, asc, desc, eq, inArray, isNull, lte, or } from "drizzle-orm";
 import type { CommerceDb } from "./queries";
 import {
   commerceCheckoutIntents,
@@ -22,6 +23,7 @@ export type StorefrontOrderEventKind =
   | "fulfillment_failed"
   | "fulfillment_submitted"
   | "payment_confirmed"
+  | "gift_card_redeemed_after_review"
   | "discount_redeemed_after_review"
   | "inventory_released_for_fulfillment"
   | "returned_refunded"
@@ -76,6 +78,7 @@ const publicOrder = (
   fulfillment: typeof commerceStorefrontFulfillmentJobs.$inferSelect | null,
 ) => ({
   amountCents: order.amount_cents,
+  giftCardCents: order.gift_card_cents,
   createdAt: order.created_at,
   currency: order.currency,
   customerEmail: order.customer_email,
@@ -116,6 +119,15 @@ export const createStorefrontOrderService = (options: {
     providerRefundId?: string;
     providerSessionId: string;
   }) => Promise<PaymentRefund>;
+  /** Required when returning less than the original provider charge. */
+  refundPaymentAmount?: (input: {
+    amountCents: number;
+    idempotencyKey: string;
+    installationId: string;
+    ownerKey: string;
+    providerRefundId?: string;
+    providerSessionId: string;
+  }) => Promise<PaymentRefund & { amountCents: number }>;
   retryMs?: number;
 }) => {
   const actionsEnabled = options.actionsEnabled ?? false;
@@ -199,8 +211,16 @@ export const createStorefrontOrderService = (options: {
     return null;
   };
 
+  const owns = (action: StorefrontOrderAction) =>
+    and(
+      eq(commerceStorefrontOrderActions.id, action.id),
+      eq(commerceStorefrontOrderActions.status, "processing"),
+      eq(commerceStorefrontOrderActions.attempts, action.attempts),
+      eq(commerceStorefrontOrderActions.worker_id, action.worker_id!),
+      gt(commerceStorefrontOrderActions.lease_expires_at, now()),
+    );
   const releaseAction = (
-    actionId: string,
+    action: StorefrontOrderAction,
     values: Partial<StorefrontOrderAction>,
   ) =>
     options.db
@@ -211,7 +231,7 @@ export const createStorefrontOrderService = (options: {
         updated_at: now(),
         worker_id: null,
       })
-      .where(eq(commerceStorefrontOrderActions.id, actionId));
+      .where(owns(action));
 
   const rejectAction = async (
     action: StorefrontOrderAction,
@@ -219,7 +239,7 @@ export const createStorefrontOrderService = (options: {
     reason: string,
   ) => {
     await options.db.transaction(async (transaction) => {
-      await transaction
+      const [rejected] = await transaction
         .update(commerceStorefrontOrderActions)
         .set({
           completed_at: now(),
@@ -229,7 +249,9 @@ export const createStorefrontOrderService = (options: {
           updated_at: now(),
           worker_id: null,
         })
-        .where(eq(commerceStorefrontOrderActions.id, action.id));
+        .where(owns(action))
+        .returning();
+      if (!rejected) throw new StorefrontOrderError("action_not_retryable");
       await transaction
         .update(commerceStorefrontOrders)
         .set({ status: orderStatus, updated_at: now() })
@@ -245,7 +267,12 @@ export const createStorefrontOrderService = (options: {
   ) => {
     const returned = action.type === "post_delivery_refund";
     await options.db.transaction(async (transaction) => {
-      await transaction
+      const order = await orderFor(
+        action.owner_key,
+        action.order_id,
+        transaction,
+      );
+      const [completed] = await transaction
         .update(commerceStorefrontOrderActions)
         .set({
           completed_at: now(),
@@ -257,19 +284,68 @@ export const createStorefrontOrderService = (options: {
           updated_at: now(),
           worker_id: null,
         })
-        .where(eq(commerceStorefrontOrderActions.id, action.id));
+        .where(owns(action))
+        .returning();
+      if (!completed) throw new StorefrontOrderError("action_not_retryable");
+      if (action.credit_cents) {
+        const [intent] = await transaction
+          .select()
+          .from(commerceCheckoutIntents)
+          .where(
+            and(
+              eq(commerceCheckoutIntents.id, order.intent_id),
+              eq(commerceCheckoutIntents.owner_key, order.owner_key),
+            ),
+          );
+        if (!intent) throw new StorefrontOrderError("refund_not_allowed");
+        await restoreGift(transaction, intent, action.id, action.credit_cents);
+      }
+      const rows = await transaction
+        .select()
+        .from(commerceStorefrontOrderActions)
+        .where(
+          and(
+            eq(commerceStorefrontOrderActions.order_id, order.id),
+            eq(commerceStorefrontOrderActions.status, "complete"),
+          ),
+        );
+      if (
+        rows.reduce((sum, row) => sum + (row.credit_cents ?? 0), 0) >
+          order.gift_card_cents ||
+        rows.reduce(
+          (sum, row) => sum + (row.provider_cents ?? order.amount_cents),
+          0,
+        ) > order.amount_cents
+      )
+        throw new StorefrontOrderError("refund_not_allowed");
+      const refunded = rows.reduce(
+        (sum, a) =>
+          sum +
+          (a.provider_cents ?? order.amount_cents) +
+          (a.credit_cents ?? 0),
+        0,
+      );
+      const total = order.amount_cents + order.gift_card_cents;
+      if (refunded > total)
+        throw new StorefrontOrderError("refund_not_allowed");
+      const full = refunded === total;
       await transaction
         .update(commerceStorefrontOrders)
         .set({
-          status: returned ? "refunded" : "cancelled_refunded",
+          status: full
+            ? returned
+              ? "refunded"
+              : "cancelled_refunded"
+            : order.status,
           updated_at: now(),
         })
         .where(eq(commerceStorefrontOrders.id, action.order_id));
-      await emitStorefrontOrderEvent(transaction, {
-        kind: returned ? "returned_refunded" : "cancelled_refunded",
-        orderId: action.order_id,
-        ownerKey: action.owner_key,
-      });
+      if (full)
+        await emitStorefrontOrderEvent(transaction, {
+          kind: returned ? "returned_refunded" : "cancelled_refunded",
+          orderId: action.order_id,
+          ownerKey: action.owner_key,
+        });
       if (returned && action.case_id) {
         await transaction
           .update(commerceStorefrontCases)
@@ -288,7 +364,11 @@ export const createStorefrontOrderService = (options: {
             kind: "refund_completed",
             order_id: action.order_id,
             owner_key: action.owner_key,
-            payload: { orderActionId: action.id },
+            payload: {
+              orderActionId: action.id,
+              providerCents: action.provider_cents,
+              creditCents: action.credit_cents,
+            },
           })
           .onConflictDoNothing();
       }
@@ -302,8 +382,11 @@ export const createStorefrontOrderService = (options: {
     order: StorefrontOrder,
   ) => {
     const retained = action.payment_refund as PaymentRefund | null;
+    let confirmed: PaymentRefund | undefined;
     try {
-      const result = await options.refundPayment({
+      if (retained?.status === "succeeded")
+        return await completeRefund(action, retained);
+      const request = {
         idempotencyKey: action.id,
         installationId: order.installation_id,
         ownerKey: order.owner_key,
@@ -311,11 +394,39 @@ export const createStorefrontOrderService = (options: {
           ? { providerRefundId: retained.providerRefundId }
           : {}),
         providerSessionId: order.provider_session_id,
-      });
-      if (result.status === "succeeded") return completeRefund(action, result);
+      };
+      const amount = action.provider_cents ?? order.amount_cents;
+      let result: PaymentRefund;
+      if (amount === 0)
+        result = {
+          status: "succeeded",
+          providerRefundId: "local:" + action.id,
+        };
+      else if (amount === order.amount_cents)
+        result = await options.refundPayment(request);
+      else {
+        if (!options.refundPaymentAmount)
+          throw new StorefrontOrderError("refund_not_allowed");
+        const partial = await options.refundPaymentAmount({
+          ...request,
+          amountCents: amount,
+        });
+        if (partial.amountCents !== amount || !partial.providerRefundId?.trim())
+          throw new StorefrontOrderError("refund_not_allowed");
+        result = partial;
+      }
+      if (
+        retained?.providerRefundId &&
+        retained.providerRefundId !== result.providerRefundId
+      )
+        throw new StorefrontOrderError("refund_not_allowed");
+      if (result.status === "succeeded") {
+        confirmed = result;
+        return await completeRefund(action, result);
+      }
       if (result.status === "failed")
         return rejectAction(action, "refund_failed", "Payment refund failed");
-      await releaseAction(action.id, {
+      await releaseAction(action, {
         last_error: null,
         next_attempt_at: new Date(now().getTime() + retryMs),
         payment_refund: result,
@@ -324,10 +435,13 @@ export const createStorefrontOrderService = (options: {
       });
 
       return { actionId: action.id, status: "pending" as const };
-    } catch (error) {
-      await releaseAction(action.id, {
+    } catch {
+      await releaseAction(action, {
+        ...(confirmed ? { payment_refund: confirmed } : {}),
         last_error:
-          error instanceof Error ? error.message : "Ambiguous payment refund",
+          confirmed || retained?.status === "succeeded"
+            ? "Provider confirmed. Review local restoration"
+            : "Ambiguous payment refund",
         phase: "refunding",
         status: "quarantined",
       });
@@ -367,7 +481,7 @@ export const createStorefrontOrderService = (options: {
           providerOrderId: job.provider_order_id,
         });
       } catch (error) {
-        await releaseAction(action.id, {
+        await releaseAction(action, {
           last_error:
             error instanceof Error
               ? error.message
@@ -404,7 +518,12 @@ export const createStorefrontOrderService = (options: {
           phase: "fulfillment_cancelled",
           updated_at: now(),
         })
-        .where(eq(commerceStorefrontOrderActions.id, action.id));
+        .where(owns(action))
+        .returning()
+        .then((rows) => {
+          if (!rows.length)
+            throw new StorefrontOrderError("action_not_retryable");
+        });
     });
 
     return refund(
@@ -570,6 +689,11 @@ export const createStorefrontOrderService = (options: {
           and(
             eq(commerceStorefrontOrderActions.id, actionId),
             eq(commerceStorefrontOrderActions.owner_key, ownerKey),
+            inArray(commerceStorefrontOrderActions.status, [
+              "processing",
+              "pending",
+              "retry",
+            ]),
           ),
         )
         .returning();
@@ -587,10 +711,31 @@ export const createStorefrontOrderService = (options: {
       if (!actionsEnabled) throw new StorefrontOrderError("action_disabled");
       return options.db.transaction(async (tx) => {
         const order = await orderFor(input.ownerKey, input.orderId, tx);
-        if (["cancelled_refunded", "fulfilled"].includes(order.status))
+        if (
+          (
+            await tx
+              .select({ id: commerceStorefrontOrderActions.id })
+              .from(commerceStorefrontOrderActions)
+              .where(
+                and(
+                  eq(commerceStorefrontOrderActions.order_id, order.id),
+                  eq(
+                    commerceStorefrontOrderActions.type,
+                    "post_delivery_refund",
+                  ),
+                ),
+              )
+              .limit(1)
+          ).length
+        )
+          throw new StorefrontOrderError("cancellation_not_allowed");
+        if (
+          ["cancelled_refunded", "fulfilled", "refunded"].includes(order.status)
+        )
           throw new StorefrontOrderError("cancellation_not_allowed");
         const held =
           order.status === "inventory_review" ||
+          order.status === "gift_card_review" ||
           order.status === "discount_review";
         if (
           held &&
@@ -609,6 +754,8 @@ export const createStorefrontOrderService = (options: {
             idempotency_key: input.idempotencyKey,
             order_id: order.id,
             owner_key: input.ownerKey,
+            provider_cents: order.amount_cents,
+            credit_cents: order.gift_card_cents,
             phase: held ? "fulfillment_cancelled" : "requested",
             reason: input.reason,
             requested_by: input.requestedBy,
@@ -637,7 +784,11 @@ export const createStorefrontOrderService = (options: {
               )
               .limit(1);
         const action = created ?? known;
-        if (!action || action.order_id !== order.id)
+        if (
+          !action ||
+          action.order_id !== order.id ||
+          action.type !== "cancel_refund"
+        )
           throw new StorefrontOrderError("action_not_found");
         if (created)
           await tx
@@ -649,6 +800,7 @@ export const createStorefrontOrderService = (options: {
       });
     },
     requestRefund: async (input: {
+      amountCents?: number;
       caseId: string;
       idempotencyKey: string;
       orderId: string;
@@ -657,66 +809,91 @@ export const createStorefrontOrderService = (options: {
       requestedBy: string;
     }) => {
       if (!actionsEnabled) throw new StorefrontOrderError("action_disabled");
-      const order = await orderFor(input.ownerKey, input.orderId);
-      if (["cancelled_refunded", "refunded"].includes(order.status))
-        throw new StorefrontOrderError("refund_not_allowed");
-      const [caseEntry] = await options.db
-        .select({ id: commerceStorefrontCases.id })
-        .from(commerceStorefrontCases)
-        .where(
-          and(
-            eq(commerceStorefrontCases.id, input.caseId),
-            eq(commerceStorefrontCases.owner_key, input.ownerKey),
-            eq(commerceStorefrontCases.order_id, order.id),
-            eq(commerceStorefrontCases.kind, "return"),
-            eq(commerceStorefrontCases.status, "approved"),
-          ),
+      return options.db.transaction(async (tx) => {
+        const order = await orderFor(input.ownerKey, input.orderId, tx);
+        const actions = await tx
+          .select()
+          .from(commerceStorefrontOrderActions)
+          .where(eq(commerceStorefrontOrderActions.order_id, order.id));
+        const known = actions.find(
+          (a) => a.idempotency_key === input.idempotencyKey,
+        );
+        if (known) {
+          if (
+            known.case_id !== input.caseId ||
+            known.requested_cents !== (input.amountCents ?? null)
+          )
+            throw new StorefrontOrderError("refund_not_allowed");
+          return known;
+        }
+        if (
+          order.status !== "fulfilled" ||
+          !input.idempotencyKey.trim() ||
+          actions.some(
+            (a) => a.status !== "complete" || a.case_id === input.caseId,
+          )
         )
-        .limit(1);
-      if (!caseEntry) throw new StorefrontOrderError("refund_not_allowed");
-      const [created] = await options.db
-        .insert(commerceStorefrontOrderActions)
-        .values({
-          case_id: input.caseId,
-          idempotency_key: input.idempotencyKey,
-          order_id: order.id,
-          owner_key: input.ownerKey,
-          reason: input.reason,
-          requested_by: input.requestedBy,
-          type: "post_delivery_refund",
-        })
-        .onConflictDoNothing()
-        .returning();
-      const [known] = created
-        ? []
-        : await options.db
-            .select()
-            .from(commerceStorefrontOrderActions)
-            .where(
-              and(
-                eq(commerceStorefrontOrderActions.owner_key, input.ownerKey),
-                or(
-                  eq(
-                    commerceStorefrontOrderActions.idempotency_key,
-                    input.idempotencyKey,
-                  ),
-                  and(
-                    eq(commerceStorefrontOrderActions.order_id, order.id),
-                    eq(
-                      commerceStorefrontOrderActions.type,
-                      "post_delivery_refund",
-                    ),
-                  ),
-                ),
-              ),
-            )
-            .limit(1);
-      const action = created ?? known;
-      if (!action) throw new StorefrontOrderError("action_not_found");
-      if (action.case_id !== input.caseId)
-        throw new StorefrontOrderError("refund_not_allowed");
-
-      return action;
+          throw new StorefrontOrderError("refund_not_allowed");
+        const [entry] = await tx
+          .select()
+          .from(commerceStorefrontCases)
+          .where(
+            and(
+              eq(commerceStorefrontCases.id, input.caseId),
+              eq(commerceStorefrontCases.owner_key, input.ownerKey),
+              eq(commerceStorefrontCases.order_id, order.id),
+              eq(commerceStorefrontCases.kind, "return"),
+              eq(commerceStorefrontCases.status, "approved"),
+            ),
+          )
+          .for("update");
+        if (!entry || (entry.resolution && entry.resolution.kind !== "refund"))
+          throw new StorefrontOrderError("refund_not_allowed");
+        const cash =
+          order.amount_cents -
+          actions.reduce(
+            (sum, a) => sum + (a.provider_cents ?? order.amount_cents),
+            0,
+          );
+        const credit =
+          order.gift_card_cents -
+          actions.reduce((sum, a) => sum + (a.credit_cents ?? 0), 0);
+        const amount =
+          input.amountCents === undefined ? cash + credit : input.amountCents;
+        if (
+          !Number.isSafeInteger(amount) ||
+          amount <= 0 ||
+          amount > cash + credit ||
+          cash < 0 ||
+          credit < 0
+        )
+          throw new StorefrontOrderError("refund_not_allowed");
+        const provider = Math.min(cash, amount);
+        if (
+          provider > 0 &&
+          provider !== order.amount_cents &&
+          !options.refundPaymentAmount
+        )
+          throw new StorefrontOrderError("refund_not_allowed");
+        const [created] = await tx
+          .insert(commerceStorefrontOrderActions)
+          .values({
+            case_id: input.caseId,
+            idempotency_key: input.idempotencyKey,
+            order_id: order.id,
+            owner_key: input.ownerKey,
+            requested_cents: input.amountCents,
+            provider_cents: provider,
+            credit_cents: amount - provider,
+            reason: input.reason,
+            requested_by: input.requestedBy,
+            type: "post_delivery_refund",
+          })
+          .onConflictDoNothing()
+          .returning();
+        if (!created) throw new StorefrontOrderError("refund_not_allowed");
+        return created;
+      });
     },
     retryAction: async (ownerKey: string, actionId: string) => {
       const [updated] = await options.db

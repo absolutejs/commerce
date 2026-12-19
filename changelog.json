@@ -6,6 +6,91 @@
 			"changes": [
 				{
 					"kind": "changed",
+					"summary": "Apply one gift card after discounts, review short payments and restore credit after provider-first refunds.",
+					"symbols": [
+						"StorefrontCartQuote",
+						"StorefrontCartErrorCode",
+						"createStorefrontCheckout",
+						"createStorefrontPaymentService",
+						"StorefrontPaymentService",
+						"createStorefrontPaymentReconciliation",
+						"StorefrontOrderEventKind",
+						"createStorefrontAftercareEvidenceService",
+						"createStorefrontAftercareService",
+						"StorefrontOrderService",
+						"StorefrontOrderAction",
+						"StorefrontOrder",
+						"GiftCard"
+					]
+				},
+				{
+					"kind": "added",
+					"summary": "Open existing card balances and audit gift card and store credit journals.",
+					"symbols": [
+						"assignGiftCard",
+						"auditGiftCards",
+						"commerceGiftCardLedger",
+						"commerceGiftCardHolds"
+					]
+				},
+				{
+					"kind": "changed",
+					"summary": "Regenerate inferred Drizzle result declarations with the updated store schema, including property and union ordering changes.",
+					"symbols": [
+						"createReview",
+						"listApprovedReviews",
+						"listSavedDesigns",
+						"createInvoice",
+						"listGiftContributions",
+						"listGroupOrders",
+						"listActiveSubscribers",
+						"markCartsRecovered",
+						"markReminded",
+						"createCatalog",
+						"upsertCatalogSource",
+						"upsertCatalogProduct",
+						"upsertProductVariant",
+						"upsertProductVariants",
+						"listProductVariants",
+						"createCatalogListing",
+						"listCatalogListings",
+						"createCatalogCollection",
+						"listCatalogCollections",
+						"listCollectionListings",
+						"offerCatalogProduct",
+						"createStorefrontMerchandisingService",
+						"createStorefrontAftercareEscalationService",
+						"emitStorefrontOrderEvent",
+						"emitStorefrontCaseEvent",
+						"recordStorefrontDispute"
+					]
+				},
+				{
+					"kind": "breaking",
+					"migration": {
+						"instruction": "Drain old writers, migrate the Drizzle tables and indexes, assign prior balances with assignGiftCard and pass ownerKey, currency and a stable redemption key as documented in the README.",
+						"manual": true
+					},
+					"summary": "Require scoped gift cards, transactional redemption and one refund allocation per approved return.",
+					"symbols": [
+						"issueGiftCard",
+						"getGiftCard",
+						"redeemGiftCard",
+						"commerceGiftCards",
+						"commerceStorefrontOrderActions",
+						"commerceStorefrontOrders",
+						"commerceDrizzleSchema",
+						"createStorefrontOrderService"
+					]
+				}
+			],
+			"date": "2026-12-19",
+			"version": "0.40.1-beta.72"
+		},
+		{
+			"changes": [
+				{
+					"kind": "changed",
 					"summary": "Assign existing codes to a merchant and currency before durable redemption.",
 					"symbols": [
 						"commerceDiscounts",

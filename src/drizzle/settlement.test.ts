@@ -30,6 +30,11 @@ async function setup(
     installs,
     events,
     schema.commerceStorefrontOrderActions,
+    schema.commerceStorefrontCases,
+    schema.commerceStorefrontCaseEvents,
+    schema.commerceGiftCards,
+    schema.commerceGiftCardLedger,
+    schema.commerceGiftCardHolds,
     schema.commerceProductVariants,
     schema.commerceInventoryReservations,
     schema.commerceDiscounts,
@@ -62,12 +67,15 @@ async function setup(
       );
     });
     for (const { config } of indexes)
-      if (config.unique)
+      if (config.unique && !config.where)
         defs.push(
           "unique (" + config.columns.map((c) => c.name).join(",") + ")",
         );
     await pg.exec("create table " + name + " (" + defs.join(",") + ")");
   }
+  await pg.exec(
+    "create unique index cancel_once on commerce_storefront_order_actions(order_id) where type='cancel_refund'",
+  );
   const ownerKey = "shop",
     installationId = crypto.randomUUID(),
     checkoutIntentId = crypto.randomUUID();
@@ -695,7 +703,7 @@ test(
 
 // Optional integration run against a disposable PostgreSQL Unix socket.
 if (process.env.COMMERCE_TEST_PG_SOCKET)
-  for (const scenario of [inventoryScenario, discountScenario])
+  for (const scenario of [inventoryScenario, discountScenario, giftScenario])
     test(
       scenario.name + " across eight PostgreSQL connections",
       async () => {
@@ -1291,4 +1299,377 @@ async function discountScenario({
     "discount_review",
   );
   expect(await used()).toBe(2);
+}
+
+test(
+  "gift cards share held capacity, exact spends and original-source refunds",
+  () => fixture(giftScenario),
+  30000,
+);
+
+async function giftScenario({
+  db,
+  ownerKey,
+  installationId,
+  orders,
+  jobs,
+}: Awaited<ReturnType<typeof setup>>) {
+  const account = { ownerKey, currency: "USD", code: "PRIVATE-GIFT" };
+  const {
+    issueGiftCard,
+    assignGiftCard,
+    getGiftCard,
+    redeemGiftCard,
+    auditGiftCards,
+    commerceGiftCards: cards,
+  } = schema;
+  const direct = (idempotencyKey: string, amountCents = 100) =>
+    redeemGiftCard(db, { ...account, idempotencyKey, amountCents });
+  await db
+    .insert(cards)
+    .values({ code: account.code, initial_cents: 150, balance_cents: 100 });
+  expect(await direct("unassigned")).toBeNull();
+  await expect(
+    assignGiftCard(db, { ...account, expectedBalanceCents: 150 }),
+  ).rejects.toThrow();
+  await assignGiftCard(db, { ...account, expectedBalanceCents: 100 });
+  expect(await getGiftCard(db, { ...account, ownerKey: "other" })).toBeNull();
+  expect(await getGiftCard(db, { ...account, currency: "EUR" })).toBeNull();
+  const debits = await Promise.all(
+    Array.from({ length: 8 }, (_, i) => direct(String(i))),
+  );
+  expect(debits.reduce((n, d) => n + d.appliedCents, 0)).toBe(100);
+  const key = String(debits.findIndex((d) => d.appliedCents === 100));
+  expect((await direct(key)).appliedCents).toBe(100);
+  await expect(direct(key, 40)).rejects.toThrow();
+  await expect(direct("bad", -1)).rejects.toThrow();
+  account.code = "PRIVATE-STORE-CREDIT";
+  await issueGiftCard(db, { ...account, cents: 500 });
+  await expect(issueGiftCard(db, { ...account, cents: 500 })).rejects.toThrow();
+  const balance = async () => (await getGiftCard(db, account)).balance_cents;
+  let clock = Date.now(),
+    calls = 0;
+  const now = () => new Date(clock);
+  const service = createStorefrontPaymentService({
+    db,
+    enabled: true,
+    inventoryHoldMs: 60000,
+    now,
+    credentialAvailable: async () => true,
+    paymentFor: async () => ({
+      createCheckout: async (input) => {
+        calls++;
+        expect(JSON.stringify(input)).not.toContain("PRIVATE");
+        const charged = input.lineItems.reduce(
+          (sum, line) => sum + line.amountCents * line.quantity,
+          0,
+        );
+        return { id: "cs_" + input.idempotencyKey, charged };
+      },
+      verifyWebhook: async (body) => JSON.parse(body),
+    }),
+  });
+  const storefront = {
+    catalog: {
+      id: crypto.randomUUID(),
+      ownerKey,
+      currency: "USD",
+      slug: "shop",
+      status: "active",
+    },
+    listings: [
+      {
+        listing: {
+          id: "listing",
+          status: "active",
+          basePriceCents: 500,
+          customization: {},
+          customizationMode: "none",
+        },
+        product: { title: "Shirt" },
+        variants: [
+          { id: "shirt", inventoryPolicy: "external", available: true },
+        ],
+      },
+    ],
+  };
+  await db.insert(schema.commerceDiscounts).values({
+    owner_key: ownerKey,
+    code: "SAVE",
+    currency: "USD",
+    amount_off: 100,
+  });
+  const checkout = (idempotencyKey: string, limitCents = 500) =>
+    service.checkout({
+      ownerKey,
+      installationId,
+      idempotencyKey,
+      orderAccessToken: "token",
+      giftCard: { code: account.code, limitCents },
+      discountCode: "SAVE",
+      storefront,
+      lines: [{ listingId: "listing", variantId: "shirt", quantity: 2 }],
+      successUrl: "ok",
+      cancelUrl: "cancel",
+    });
+  const pay = (id: string, amount = 400, failed = false) =>
+    service.processWebhook({
+      ownerKey,
+      installationId,
+      signature: "fixture",
+      payload: JSON.stringify({
+        id: crypto.randomUUID(),
+        type: failed
+          ? "checkout.session.expired"
+          : "checkout.session.completed",
+        isComplete: !failed,
+        isFailed: failed,
+        session: {
+          id: "cs_" + id,
+          metadata: { checkoutIntentId: id, ownerKey },
+          currency: "usd",
+          amountTotalCents: amount,
+          paymentReferenceId: "pi_" + id,
+          paymentStatus: failed ? "unpaid" : "paid",
+        },
+      }),
+    });
+  const order = async (id: string) =>
+    (await db.select().from(orders).where(eq(orders.intent_id, id)))[0]!;
+  const race = await Promise.allSettled(
+    Array.from({ length: 8 }, (_, i) => checkout("compete" + i)),
+  );
+  expect(race.filter((r) => r.status === "fulfilled")).toHaveLength(1);
+  for (const r of race)
+    if (r.status === "rejected")
+      expect(r.reason.code).toBe("gift_card_unavailable");
+  const winner = "compete" + race.findIndex((r) => r.status === "fulfilled");
+  const first = await checkout(winner);
+  expect(first.checkout.charged).toBe(400);
+  expect(first.quote.giftCard.appliedCents).toBe(500);
+  expect(JSON.stringify(first)).not.toContain("PRIVATE");
+  expect(calls).toBe(1);
+  await expect(checkout(winner, 300)).rejects.toThrow();
+  expect((await direct("blocked")).appliedCents).toBe(0);
+  await pay(first.checkoutIntentId, 400, true);
+  expect((await getGiftCard(db, account)).availableCents).toBe(500);
+  const second = await checkout("second", 300);
+  expect(second.checkout.charged).toBe(600);
+  await expect(pay(second.checkoutIntentId, 900)).rejects.toThrow();
+  await Promise.all([
+    pay(second.checkoutIntentId, 600),
+    pay(second.checkoutIntentId, 600),
+  ]);
+  expect(await balance()).toBe(200);
+  const paid = await order(second.checkoutIntentId);
+  expect(paid.gift_card_cents).toBe(300);
+  await db
+    .update(orders)
+    .set({ status: "fulfilled" })
+    .where(eq(orders.id, paid.id));
+  const amounts: number[] = [];
+  let pending = true;
+  const actions = schema.createStorefrontOrderService({
+    db,
+    actionsEnabled: true,
+    now,
+    retryMs: 1,
+    refundPayment: async () => {
+      throw Error("unexpected full refund");
+    },
+    refundPaymentAmount: async (input) => {
+      amounts.push(input.amountCents);
+      return {
+        amountCents: input.amountCents,
+        providerRefundId: input.idempotencyKey,
+        status: pending ? "pending" : "succeeded",
+      };
+    },
+  });
+  const request = async (amountCents: number) => {
+    const [entry] = await db
+      .insert(schema.commerceStorefrontCases)
+      .values({
+        order_id: paid.id,
+        owner_key: ownerKey,
+        kind: "return",
+        status: "approved",
+        subject: "test",
+        requested_by: "operator",
+        reason: "test",
+        idempotency_key: crypto.randomUUID(),
+      })
+      .returning();
+    return {
+      ownerKey,
+      caseId: entry.id,
+      orderId: paid.id,
+      idempotencyKey: entry.id,
+      amountCents,
+      requestedBy: "ops",
+      reason: "return",
+    };
+  };
+  const run = async () => (await actions.runActionCycle("ops", 1))[0]?.status;
+  const a = await request(250),
+    b = await request(450),
+    c = await request(200);
+  const a1 = await actions.requestRefund(a);
+  expect((await actions.requestRefund(a)).id).toBe(a1.id);
+  await expect(actions.requestRefund(b)).rejects.toThrow();
+  expect(await run()).toBe("pending");
+  expect(await balance()).toBe(200);
+  clock += 10;
+  pending = false;
+  expect(await run()).toBe("complete");
+  expect(await balance()).toBe(200);
+  const b1 = await actions.requestRefund(b);
+  expect([b1.provider_cents, b1.credit_cents]).toEqual([350, 100]);
+  pending = true;
+  expect(await run()).toBe("pending");
+  expect(await balance()).toBe(200);
+  clock += 10;
+  pending = false;
+  expect(await run()).toBe("complete");
+  expect(await balance()).toBe(300);
+  await expect(
+    actions.requestRefund({ ...c, amountCents: 201 }),
+  ).rejects.toThrow();
+  await actions.requestRefund(c);
+  await Promise.all([run(), run()]);
+  expect(await balance()).toBe(500);
+  expect(amounts).toEqual([250, 250, 350, 350]);
+  expect((await order(second.checkoutIntentId)).status).toBe("refunded");
+  await expect(
+    actions.quarantineAction(ownerKey, a1.id, "stale"),
+  ).rejects.toThrow();
+  const expired = await checkout("expired");
+  clock += 61000;
+  const current = await checkout("current");
+  await pay(expired.checkoutIntentId);
+  const held = await order(expired.checkoutIntentId);
+  expect(held.status).toBe("gift_card_review");
+  expect(held.gift_card_cents).toBe(0);
+  expect(
+    await db.select().from(jobs).where(eq(jobs.order_id, held.id)),
+  ).toHaveLength(0);
+  const action = {
+    ownerKey,
+    installationId,
+    checkoutIntentId: expired.checkoutIntentId,
+    operatorId: "ops",
+    expectedReference: "cs_" + expired.checkoutIntentId,
+    expectedGiftCardOrderId: held.id,
+  };
+  const review = createStorefrontPaymentReconciliation({
+    db,
+    now,
+    allowRecovery: true,
+    readerFor: async () => ({
+      readSettlement: async () => ({
+        state: "paid",
+        provider: "stripe",
+        live: true,
+        ownerKey,
+        reference: action.expectedReference,
+        paymentId: "pi_" + expired.checkoutIntentId,
+        merchantOrderId: expired.checkoutIntentId,
+        currency: "USD",
+        amountCents: 400,
+      }),
+    }),
+  });
+  expect(await review.recover(action)).toBe("gift_card_review");
+  await pay(current.checkoutIntentId, 400, true);
+  expect(
+    await review.recover({ ...action, expectedGiftCardOrderId: "wrong" }),
+  ).toBe("conflict");
+  expect(
+    (
+      await Promise.all([review.recover(action), review.recover(action)])
+    ).sort(),
+  ).toEqual(["matched", "recovered"]);
+  expect(await balance()).toBe(0);
+  let providerCalls = 0;
+  const cancellation = schema.createStorefrontOrderService({
+    db,
+    actionsEnabled: true,
+    now,
+    refundPayment: async () => {
+      providerCalls++;
+      await db
+        .update(cards)
+        .set({ balance_cents: 1 })
+        .where(eq(cards.code, account.code));
+      return { providerRefundId: "refund", status: "succeeded" };
+    },
+  });
+  const cancel = await cancellation.requestCancellation({
+    ownerKey,
+    orderId: held.id,
+    idempotencyKey: "refund",
+    reason: "test",
+    requestedBy: "ops",
+  });
+  expect((await cancellation.runActionCycle("cancel"))[0].status).toBe(
+    "quarantined",
+  );
+  await db
+    .update(cards)
+    .set({ balance_cents: 0 })
+    .where(eq(cards.code, account.code));
+  await cancellation.retryAction(ownerKey, cancel.id);
+  expect((await cancellation.runActionCycle("cancel"))[0].status).toBe(
+    "complete",
+  );
+  expect(providerCalls).toBe(1);
+  expect(await balance()).toBe(500);
+  const failed = await checkout("failed-refund");
+  await pay(failed.checkoutIntentId);
+  const rejected = schema.createStorefrontOrderService({
+    db,
+    actionsEnabled: true,
+    now,
+    refundPayment: async () => ({
+      providerRefundId: "failed",
+      status: "failed",
+    }),
+  });
+  await rejected.requestCancellation({
+    ownerKey,
+    orderId: (await order(failed.checkoutIntentId)).id,
+    idempotencyKey: "failed",
+    requestedBy: "ops",
+    reason: "test",
+  });
+  expect((await rejected.runActionCycle("failed"))[0].status).toBe("rejected");
+  expect(await balance()).toBe(0);
+  const full = { ...account, code: "PRIVATE-FULL" };
+  await issueGiftCard(db, { ...full, cents: 900 });
+  account.code = full.code;
+  const covered = await checkout("covered", 900);
+  expect(covered.checkout.charged).toBe(0);
+  await pay(covered.checkoutIntentId, 0);
+  expect(await balance()).toBe(0);
+  await cancellation.requestCancellation({
+    ownerKey,
+    orderId: (await order(covered.checkoutIntentId)).id,
+    idempotencyKey: "covered",
+    requestedBy: "ops",
+    reason: "test",
+  });
+  expect((await cancellation.runActionCycle("covered"))[0].status).toBe(
+    "complete",
+  );
+  expect(providerCalls).toBe(1);
+  expect(await balance()).toBe(900);
+  const audit = await auditGiftCards(db, { ownerKey });
+  expect(audit.evidence.matched).toBe(3);
+  expect(JSON.stringify(audit)).not.toContain("PRIVATE");
+  await db
+    .update(cards)
+    .set({ balance_cents: 1 })
+    .where(eq(cards.code, account.code));
+  expect((await auditGiftCards(db, { ownerKey })).evidence.conflicts).toBe(1);
+  await expect(direct("drift")).rejects.toThrow();
 }

@@ -204,54 +204,13 @@ export const saveDesign = async (db: CommerceDb, design: NewSavedDesign) => {
   return created;
 };
 
-// ---- Gift cards ----
-
-export const issueGiftCard = async (
-  db: CommerceDb,
-  input: { code: string; cents: number; recipientEmail?: string | null },
-) => {
-  const [created] = await db
-    .insert(commerceGiftCards)
-    .values({
-      balance_cents: input.cents,
-      code: input.code.trim().toUpperCase(),
-      initial_cents: input.cents,
-      recipient_email: input.recipientEmail ?? null,
-    })
-    .returning();
-
-  return created;
-};
-
-export const getGiftCard = async (db: CommerceDb, code: string) => {
-  const [card] = await db
-    .select()
-    .from(commerceGiftCards)
-    .where(eq(commerceGiftCards.code, code.trim().toUpperCase()))
-    .limit(1);
-
-  return card ?? null;
-};
-
-// Apply up to `amountCents` from a card; returns how much was applied + the new
-// balance, or null if the code is unknown. Applying 0 (empty card) is a no-op.
-export const redeemGiftCard = async (
-  db: CommerceDb,
-  code: string,
-  amountCents: number,
-): Promise<GiftCardRedemption | null> => {
-  const card = await getGiftCard(db, code);
-  if (!card) return null;
-  const applied = Math.max(0, Math.min(card.balance_cents, amountCents));
-  const balance = card.balance_cents - applied;
-  if (applied > 0)
-    await db
-      .update(commerceGiftCards)
-      .set({ balance_cents: balance })
-      .where(eq(commerceGiftCards.code, card.code));
-
-  return { appliedCents: applied, balanceCents: balance };
-};
+export {
+  issueGiftCard,
+  getGiftCard,
+  assignGiftCard,
+  redeemGiftCard,
+  auditGiftCards,
+} from "./giftCards";
 
 // ---- B2B companies ----
 

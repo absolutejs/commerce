@@ -72,6 +72,32 @@ webhooks are verified before persistence, deduplicated by provider event id,
 and transactionally record payment after checking the tenant, installation,
 session, amount, and currency. Only allocated orders enter fulfillment.
 
+### Migrating gift cards and store credit in beta.72
+
+This is a breaking beta. Pause old writers and drain refund workers before switching. Back up and reconcile existing balances and outstanding refunds. Apply a reviewed Drizzle migration from `commerceDrizzleSchema` including the generated unique card ID, owner and currency, gift card ledger and holds, order credit and action amount columns. Replace the old order/type unique index with the cancellation and return indexes. Review any duplicate case IDs first. Resume only after all writers use the new helpers. A legacy balance cannot be spent until an operator assigns it.
+
+```ts
+const card = { ownerKey, currency: "USD", code };
+// For an existing unassigned card, once, after checking the current balance
+await assignGiftCard(db, { ...card, expectedBalanceCents: 1200 });
+// For a different, new card or store credit
+await issueGiftCard(db, { ...card, code: newCode, cents: 500 });
+const snapshot = await getGiftCard(db, card);
+const result = await redeemGiftCard(db, {
+  ...card,
+  amountCents: 400,
+  idempotencyKey: paymentId,
+});
+```
+
+Use trusted owner and currency values. Card codes are globally unique bearer credentials. Keep them and lookup results private. The current card table still stores the redeemable code. The new ledger, holds and checkout quotes use the opaque card ID. A direct spend applies up to the available balance and returns its original result on a same-card key retry. Check `appliedCents` even for zero. Use `availableCents` for a current view including holds. Never debit manually alongside durable checkout.
+
+For durable checkout pass `giftCard: { code, limitCents: 400 }` to the payment service. The limit is optional. One code applies after the optional discount. The shared hold ends at the checkout or discount deadline. Confirmed failure releases it. The provider receives the remainder as net line prices and must support zero-total checkout when the card covers everything. The order records the provider amount in `amount_cents` and captured credit in `gift_card_cents`. After a late payment, `gift_card_review` means no debit or fulfillment occurred. Verify the original payment and available card balance and use authorized checkout recovery with `expectedGiftCardOrderId`, or cancel and refund. Review any remaining inventory hold separately.
+
+For a fulfilled order, call `requestRefund` with one approved return case and one stable key per refund. Omit `amountCents` for the remaining total. Provider funds return first. For a smaller provider portion configure `refundPaymentAmount` and pass the exact amount and action key to the gateway. Return the verified `amountCents`, `providerRefundId` and status. Poll an existing refund ID instead of creating a new one. The original full-charge `refundPayment` callback still handles an entire provider payment. A card-only restoration skips the provider. A pending or failed provider refund restores no credit. Review ambiguous outcomes before retrying quarantined actions. A retained success lets the worker retry only local restoration.
+
+Use `auditGiftCards(db, { ownerKey, limit: 25 })` and follow `after: page.next` to null. Check unassigned legacy cards separately. Save only `page.evidence` for Doctor. The audit compares scoped ledger totals and active holds with stored balances. It cannot verify historic activity before the opening entry.
+
 ### Migrating discounts in beta.71
 
 Use `createStorefrontPaymentService().checkout({ ...checkout, discountCode: "SAVE" })`.

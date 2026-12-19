@@ -47,6 +47,12 @@ export type ResolvedStorefrontCartLine = {
 };
 
 export type StorefrontCartQuote = {
+  giftCard?: {
+    cardId: string;
+    appliedCents: number;
+    providerCents: number;
+    holdExpiresAt: number;
+  };
   /** Original lines and subtotal remain gross. Charge the discounted total. */
   discount?: {
     code: string;
@@ -67,6 +73,8 @@ export type StorefrontCartQuote = {
 };
 
 export type StorefrontCartErrorCode =
+  | "gift_card_unavailable"
+  | "gift_card_hold_expired"
   | "discount_unavailable"
   | "discount_hold_expired"
   | "cart_empty"
@@ -293,6 +301,8 @@ export const createStorefrontCheckout = async (options: {
   storefront: PublishedStorefront;
   successUrl: string;
 }): Promise<{ checkout: CheckoutResult; quote: StorefrontCartQuote }> => {
+  if ("giftCard" in options || "giftCards" in options)
+    throw new StorefrontCartError("gift_card_unavailable");
   if (
     "discountCode" in options ||
     "discountCodes" in options ||

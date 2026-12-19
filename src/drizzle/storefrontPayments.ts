@@ -5,7 +5,14 @@ import {
   checkDiscountHold,
 } from "./storefrontDiscounts";
 import { StorefrontCartError } from "../core/storefront";
-import { checkoutQuote } from "../core/checkoutQuote";
+import {
+  giftIdentity,
+  holdGift,
+  checkGiftHold,
+  releaseGift,
+  captureGift,
+} from "./giftCards";
+import { checkoutQuote, providerTotal } from "../core/checkoutQuote";
 import {
   activeHold,
   reserveInventory,
@@ -185,8 +192,7 @@ async function queuePaidOrder(
     },
   });
 }
-const payable = (intent: Intent) =>
-  intent.quote.discount?.totalCents ?? intent.quote.subtotalCents;
+const payable = (intent: Intent) => providerTotal(intent.quote);
 
 async function allocatePayment(
   tx: CommerceDb,
@@ -194,8 +200,16 @@ async function allocatePayment(
   now: () => Date,
 ) {
   if (!(await redeemDiscount(tx, intent, now))) {
+    await releaseGift(tx, intent);
     await releaseInventory(tx, intent);
     return "discount_review" as const;
+  }
+  return allocateGift(tx, intent, now);
+}
+async function allocateGift(tx: CommerceDb, intent: Intent, now: () => Date) {
+  if (!(await captureGift(tx, intent, now))) {
+    await releaseInventory(tx, intent);
+    return "gift_card_review" as const;
   }
   return (await settleInventory(tx, intent, now))
     ? ("paid" as const)
@@ -222,6 +236,10 @@ const recordPaidOrder = async (
     .values({
       access_token_hash: intent.access_token_hash,
       amount_cents: payable(intent),
+      gift_card_cents:
+        status === "paid" || status === "inventory_review"
+          ? (intent.quote.giftCard?.appliedCents ?? 0)
+          : 0,
       catalog_id: intent.catalog_id,
       currency: intent.quote.currency,
       customer_email: session.customerEmail,
@@ -248,7 +266,9 @@ const recordPaidOrder = async (
         ? recovery
         : status === "inventory_review"
           ? { ...recovery, inventoryReview: true }
-          : { ...recovery, discountReview: true },
+          : status === "gift_card_review"
+            ? { ...recovery, giftCardReview: true }
+            : { ...recovery, discountReview: true },
   });
   return status;
 };
@@ -439,6 +459,7 @@ export const createStorefrontPaymentService = (options: {
         .where(eq(commerceCheckoutIntents.id, intent.id));
       if (!complete) {
         await releaseDiscount(transaction, intent, now());
+        await releaseGift(transaction, intent);
         await releaseInventory(transaction, intent);
       } else await recordPaidOrder(transaction, intent, event.session, now);
       return { duplicate: false, status };
@@ -1046,6 +1067,7 @@ export const createStorefrontPaymentService = (options: {
     },
     checkout: async (input: {
       discountCode?: string;
+      giftCard?: { code: string; limitCents?: number };
       cancelUrl: string;
       idempotencyKey: string;
       installationId: string;
@@ -1072,7 +1094,26 @@ export const createStorefrontPaymentService = (options: {
             discountCode.includes("\0")))
       )
         throw new StorefrontCartError("discount_unavailable");
+      if (
+        "giftCards" in input ||
+        (input.giftCard !== undefined &&
+          (!input.giftCard ||
+            typeof input.giftCard !== "object" ||
+            Array.isArray(input.giftCard) ||
+            input.ownerKey !== input.storefront.catalog.ownerKey))
+      )
+        throw new StorefrontCartError("gift_card_unavailable");
+      const giftCard =
+        input.giftCard === undefined
+          ? undefined
+          : await giftIdentity(options.db, {
+              code: input.giftCard.code,
+              limitCents: input.giftCard.limitCents,
+              ownerKey: input.ownerKey,
+              currency: input.storefront.catalog.currency.toUpperCase(),
+            });
       const requestDigest = storefrontCheckoutRequestDigest({
+        ...(giftCard ? { giftCard } : {}),
         ...(discountCode === undefined ? {} : { discountCode }),
         catalogId: input.storefront.catalog.id,
         lines: input.lines,
@@ -1121,11 +1162,15 @@ export const createStorefrontPaymentService = (options: {
             .onConflictDoNothing()
             .returning();
           if (created) {
-            const priced =
+            const discounted =
               discountCode === undefined
                 ? created
                 : await reserveDiscount(tx, created, discountCode, now, holdMs);
+            const priced = giftCard
+              ? await holdGift(tx, discounted, giftCard, now, holdMs)
+              : discounted;
             await reserveInventory(tx, priced, now, holdMs);
+            if (giftCard) await checkGiftHold(tx, priced, now());
             if (priced.quote.discount)
               await checkDiscountHold(tx, priced, now());
             return priced;
@@ -1145,6 +1190,8 @@ export const createStorefrontPaymentService = (options: {
           !(await activeHold(tx, current, now()))
         )
           throw new StorefrontPaymentError("inventory_hold_expired");
+        if (current.status !== "paid" && giftCard)
+          await checkGiftHold(tx, current, now());
         if (current.status !== "paid" && current.quote.discount)
           await checkDiscountHold(tx, current, now());
         return current;
@@ -1182,6 +1229,7 @@ export const createStorefrontPaymentService = (options: {
             ),
           );
 
+        if (giftCard) await checkGiftHold(options.db, intent, now());
         if (intent.quote.discount)
           await checkDiscountHold(options.db, intent, now());
         if (!(await activeHold(options.db, intent, now())))
@@ -1721,6 +1769,7 @@ type Scope = { ownerKey: string; installationId: string };
 type Target = Scope & { checkoutIntentId: string };
 type Intent = typeof commerceCheckoutIntents.$inferSelect;
 type Recovery = {
+  expectedGiftCardOrderId?: string;
   expectedDiscountOrderId?: string;
   expectedInventoryOrderId?: string;
   operatorId: string;
@@ -1735,6 +1784,7 @@ type Finding =
   | "reversed"
   | "missing_order"
   | "missing_job"
+  | "gift_card_review"
   | "discount_review"
   | "inventory_review"
   | "duplicate_risk"
@@ -1886,6 +1936,11 @@ export const createStorefrontPaymentReconciliation = (options: {
       const orders = await (action ? orderQuery.for("update") : orderQuery);
       const [order] = orders;
       if (
+        action?.expectedGiftCardOrderId !== undefined &&
+        action.expectedGiftCardOrderId !== order?.id
+      )
+        return "conflict";
+      if (
         action?.expectedDiscountOrderId !== undefined &&
         order?.id !== action.expectedDiscountOrderId
       )
@@ -1903,6 +1958,11 @@ export const createStorefrontPaymentReconciliation = (options: {
             order.intent_id !== intent.id ||
             order.provider_session_id !== reference ||
             order.amount_cents !== amount ||
+            order.gift_card_cents !==
+              (order.status === "gift_card_review" ||
+              order.status === "discount_review"
+                ? 0
+                : (intent.quote.giftCard?.appliedCents ?? 0)) ||
             order.currency.toUpperCase() !== currency ||
             (order.provider_payment_id &&
               order.provider_payment_id !== observation.paymentId)))
@@ -1936,40 +1996,55 @@ export const createStorefrontPaymentReconciliation = (options: {
           .where(eq(commerceStorefrontFulfillmentJobs.order_id, order.id))
           .limit(2);
         if (
+          order.status === "gift_card_review" ||
           order.status === "discount_review" ||
           order.status === "inventory_review"
         ) {
-          const discount = order.status === "discount_review";
-          if (
-            jobs.length ||
-            (discount
-              ? !intent.quote.discount
-              : !intent.quote.inventory?.length)
-          )
-            return "conflict";
+          const discount = order.status === "discount_review",
+            gift = order.status === "gift_card_review";
+          const matches = discount
+            ? intent.quote.discount
+            : gift
+              ? intent.quote.giftCard
+              : intent.quote.inventory?.length;
+          if (jobs.length || !matches) return "conflict";
           if (
             !action ||
             !(discount
-              ? action?.expectedDiscountOrderId
-              : action?.expectedInventoryOrderId)
+              ? action.expectedDiscountOrderId
+              : gift
+                ? action.expectedGiftCardOrderId
+                : action.expectedInventoryOrderId)
           )
             return order.status;
           const now = options.now ?? (() => new Date());
           const status = discount
             ? await allocatePayment(tx, intent, now)
-            : (await settleInventory(tx, intent, now))
-              ? "paid"
-              : "inventory_review";
+            : gift
+              ? await allocateGift(tx, intent, now)
+              : (await settleInventory(tx, intent, now))
+                ? "paid"
+                : "inventory_review";
           if (status === order.status) return status;
-          await tx
+          const [updated] = await tx
             .update(commerceStorefrontOrders)
-            .set({ status, updated_at: now() })
-            .where(eq(commerceStorefrontOrders.id, order.id));
-          if (status === "paid") await queuePaidOrder(tx, intent, order);
+            .set({
+              status,
+              gift_card_cents:
+                status === "paid" || status === "inventory_review"
+                  ? (intent.quote.giftCard?.appliedCents ?? 0)
+                  : 0,
+              updated_at: now(),
+            })
+            .where(eq(commerceStorefrontOrders.id, order.id))
+            .returning();
+          if (status === "paid") await queuePaidOrder(tx, intent, updated!);
           await emitStorefrontOrderEvent(tx, {
             kind: discount
               ? "discount_redeemed_after_review"
-              : "inventory_released_for_fulfillment",
+              : gift
+                ? "gift_card_redeemed_after_review"
+                : "inventory_released_for_fulfillment",
             orderId: order.id,
             ownerKey: order.owner_key,
             payload: { operatorId: action.operatorId, provider, status },
@@ -2030,6 +2105,10 @@ export const createStorefrontPaymentReconciliation = (options: {
     inspect: (input: Target) => evaluate(input),
     async recover(input: Target & Recovery) {
       if (
+        (input.expectedGiftCardOrderId !== undefined &&
+          (!input.expectedGiftCardOrderId?.trim() ||
+            input.expectedInventoryOrderId !== undefined ||
+            input.expectedDiscountOrderId !== undefined)) ||
         (input.expectedDiscountOrderId !== undefined &&
           (input.expectedInventoryOrderId !== undefined ||
             !input.expectedDiscountOrderId?.trim())) ||
@@ -2044,6 +2123,7 @@ export const createStorefrontPaymentReconciliation = (options: {
       return evaluate(input, {
         operatorId: input.operatorId,
         expectedReference: input.expectedReference,
+        expectedGiftCardOrderId: input.expectedGiftCardOrderId,
         expectedDiscountOrderId: input.expectedDiscountOrderId,
         expectedInventoryOrderId: input.expectedInventoryOrderId,
       });

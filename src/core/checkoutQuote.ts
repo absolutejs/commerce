@@ -1,6 +1,10 @@
 import type { PaymentProvider } from "./payment";
 import type { StorefrontCartQuote } from "./storefront";
 
+export const providerTotal = (quote: StorefrontCartQuote) =>
+  quote.giftCard?.providerCents ??
+  quote.discount?.totalCents ??
+  quote.subtotalCents;
 // Allocate cumulative net cents proportionally. When a quantity cannot
 // divide evenly, split it between the two adjacent unit prices.
 export function checkoutLines(quote: StorefrontCartQuote) {
@@ -8,13 +12,13 @@ export function checkoutLines(quote: StorefrontCartQuote) {
     charged = 0;
   return quote.lines.flatMap((line) => {
     const base = { name: line.name, description: line.description };
-    if (!quote.discount)
+    if (!quote.discount && !quote.giftCard)
       return [
         { ...base, amountCents: line.unitAmountCents, quantity: line.quantity },
       ];
     gross += line.amountCents;
     const target = Number(
-      (BigInt(gross) * BigInt(quote.discount.totalCents)) /
+      (BigInt(gross) * BigInt(providerTotal(quote))) /
         BigInt(quote.subtotalCents),
     );
     const net = target - charged;

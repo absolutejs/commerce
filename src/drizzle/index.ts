@@ -622,6 +622,7 @@ export const commercePaymentWebhookConnectionEvents = pgTable(
 export const commerceStorefrontOrders = pgTable(
   "commerce_storefront_orders",
   {
+    gift_card_cents: integer().notNull().default(0),
     access_token_hash: varchar({ length: 64 }),
     amount_cents: integer().notNull(),
     catalog_id: uuid().notNull(),
@@ -692,6 +693,9 @@ export const commerceStorefrontFulfillmentJobs = pgTable(
 export const commerceStorefrontOrderActions = pgTable(
   "commerce_storefront_order_actions",
   {
+    provider_cents: integer(),
+    credit_cents: integer(),
+    requested_cents: integer(),
     attempts: integer().notNull().default(0),
     case_id: uuid(),
     completed_at: timestamp({ withTimezone: true }),
@@ -718,9 +722,11 @@ export const commerceStorefrontOrderActions = pgTable(
       table.owner_key,
       table.idempotency_key,
     ),
-    uniqueIndex("commerce_storefront_order_actions_order_type_idx").on(
-      table.order_id,
-      table.type,
+    uniqueIndex("commerce_storefront_order_actions_cancel_idx")
+      .on(table.order_id)
+      .where(sql`${table.type} = 'cancel_refund'`),
+    uniqueIndex("commerce_storefront_order_actions_return_idx").on(
+      table.case_id,
     ),
     index("commerce_storefront_order_actions_status_next_idx").on(
       table.status,
@@ -1315,12 +1321,50 @@ export const commerceAbandonedCarts = pgTable("abandoned_carts", {
 // Store gift cards. `code` is the redeemable handle; balance decrements as it's
 // applied to orders.
 export const commerceGiftCards = pgTable("gift_cards", {
+  id: uuid().notNull().defaultRandom().unique(),
+  owner_key: varchar({ length: 160 }),
+  currency: varchar({ length: 3 }),
   balance_cents: integer().notNull(),
   code: varchar({ length: 40 }).primaryKey(),
   created_at: timestamp({ withTimezone: true }).notNull().defaultNow(),
   initial_cents: integer().notNull(),
   recipient_email: varchar({ length: 320 }),
 });
+
+// Codes are bearer credentials. Only reference the opaque ID outside gift_cards.
+export const commerceGiftCardLedger = pgTable(
+  "commerce_gift_card_ledger",
+  {
+    id: uuid().primaryKey().defaultRandom(),
+    card_id: uuid()
+      .notNull()
+      .references(() => commerceGiftCards.id),
+    owner_key: varchar({ length: 160 }).notNull(),
+    currency: varchar({ length: 3 }).notNull(),
+    operation: varchar({ length: 230 }).notNull(),
+    requested_cents: integer().notNull(),
+    delta_cents: integer().notNull(),
+    balance_cents: integer().notNull(),
+    created_at: timestamp({ withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [
+    uniqueIndex("commerce_gift_card_operation_idx").on(t.card_id, t.operation),
+  ],
+);
+export const commerceGiftCardHolds = pgTable(
+  "commerce_gift_card_holds",
+  {
+    intent_id: uuid()
+      .primaryKey()
+      .references(() => commerceCheckoutIntents.id),
+    card_id: uuid()
+      .notNull()
+      .references(() => commerceGiftCards.id),
+    amount_cents: integer().notNull(),
+    expires_at: timestamp({ withTimezone: true }).notNull(),
+  },
+  (t) => [index("commerce_gift_card_hold_idx").on(t.card_id, t.expires_at)],
+);
 
 // A shared team/group store: members order their own size + name under one
 // store with a deadline, and the shop batches them. `slug` is the public handle.
@@ -1528,6 +1572,8 @@ export const commerceDrizzleSchema = {
   favorites: commerceFavorites,
   galleryItems: commerceGalleryItems,
   giftCards: commerceGiftCards,
+  giftCardLedger: commerceGiftCardLedger,
+  giftCardHolds: commerceGiftCardHolds,
   giftContributions: commerceGiftContributions,
   giftPools: commerceGiftPools,
   memberships: commerceMemberships,

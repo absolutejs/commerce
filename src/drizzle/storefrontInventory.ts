@@ -82,6 +82,7 @@ export async function reserveInventory(
     Math.min(
       timestamp.getTime() + holdMs,
       intent.quote.discount?.holdExpiresAt ?? Infinity,
+      intent.quote.giftCard?.holdExpiresAt ?? Infinity,
     ),
   );
   await db.insert(holds).values(
