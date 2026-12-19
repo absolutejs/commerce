@@ -31,6 +31,8 @@ async function setup(
     events,
     schema.commerceStorefrontOrderActions,
     schema.commerceStorefrontCases,
+    schema.commerceStorefrontCaseMessages,
+    schema.commerceStorefrontCaseEscalations,
     schema.commerceStorefrontCaseEvents,
     schema.commerceLoyalty,
     schema.commerceLoyaltyAccounts,
@@ -1011,6 +1013,237 @@ async function inventoryScenario({
   expect(await count()).toBe(0);
   expect(await stock()).toEqual([1, 0]);
   expect(await db.select().from(jobs)).toHaveLength(3);
+  // Exchange and checkout compete for the same last unit.
+  await db
+    .update(variants)
+    .set({ inventory_quantity: 6 })
+    .where(eq(variants.id, "a"));
+  await db
+    .update(variants)
+    .set({ inventory_quantity: 1 })
+    .where(eq(variants.id, "b"));
+  const delivered = await checkout("delivered", Array(6).fill("a"));
+  const id = delivered.checkoutIntentId;
+  await pay(id, true, 3000);
+  const [original] = await db
+    .update(orders)
+    .set({ status: "fulfilled" })
+    .where(eq(orders.intent_id, id))
+    .returning();
+  let wrong = {};
+  const care = schema.createStorefrontAftercareService({
+    db,
+    enabled: true,
+    notify: async () => {},
+    now: base.now,
+    readExchangePayment: async (input) => ({
+      ...input,
+      status: "paid",
+      currency: "USD",
+      amountCents: 100,
+      ...wrong,
+    }),
+  });
+  const open = (lineIndex: number, k: string, kind = "exchange") =>
+    care.openCustomerCase({
+      ownerKey,
+      accessToken: "token",
+      checkoutIntentId: id,
+      idempotencyKey: k,
+      kind,
+      reason: "wrong size",
+      subject: "size",
+      lines: [{ lineIndex, quantity: 1 }],
+    });
+  const target = (caseId: string) => ({ ownerKey, caseId, operatorId: "ops" });
+  const approve = (caseId: string, price = 600) =>
+    care.approveExchange({
+      ...target(caseId),
+      storefront: {
+        ...storefront,
+        listings: [
+          {
+            ...storefront.listings[0],
+            listing: {
+              ...storefront.listings[0].listing,
+              basePriceCents: price,
+            },
+          },
+        ],
+      },
+      lines: [{ listingId: "listing", variantId: "b", quantity: 1 }],
+    });
+  const inspect = (caseId: string, lineIndex: number, restock = true) =>
+    care.inspectReturn({ ...target(caseId), lines: [{ lineIndex, restock }] });
+  const owners = await Promise.allSettled(
+    Array.from({ length: 8 }, (_, i) => open(0, "claim" + i)),
+  );
+  expect(owners.filter((x) => x.status === "fulfilled")).toHaveLength(1);
+  const winner = "claim" + owners.findIndex((x) => x.status === "fulfilled");
+  const x = await open(0, winner);
+  await expect(open(1, winner)).rejects.toThrow();
+  await expect(open(0, "duplicate", "return")).rejects.toThrow();
+  await expect(open(6, "outside")).rejects.toThrow();
+  await expect(inspect(x.id, 0)).rejects.toThrow();
+  const blocked = await checkout("competing", ["b"]);
+  await expect(approve(x.id)).rejects.toThrow();
+  await pay(blocked.checkoutIntentId, false);
+  await Promise.all([approve(x.id), approve(x.id)]);
+  expect(await stock()).toEqual([0, 0]);
+  await expect(checkout("competing2", ["b"])).rejects.toThrow();
+  await expect(approve(x.id, 400)).rejects.toThrow();
+  await Promise.all([
+    care.cancelExchange(target(x.id)),
+    care.cancelExchange(target(x.id)),
+  ]);
+  expect(await stock()).toEqual([0, 1]);
+  const up = await open(0, "upgrade");
+  const accepted = await approve(up.id);
+  expect(accepted.claim.exchange.differenceCents).toBe(100);
+  const finish = {
+    ...target(up.id),
+    replacementReference: "fulfillment-1",
+    paymentId: "delta-1",
+  };
+  await expect(care.completeExchange(finish)).rejects.toThrow();
+  await expect(inspect(up.id, 1)).rejects.toThrow();
+  await Promise.all(Array.from({ length: 8 }, () => inspect(up.id, 0)));
+  expect(await stock()).toEqual([1, 0]);
+  await expect(inspect(up.id, 0, false)).rejects.toThrow();
+  await expect(care.cancelExchange(target(up.id))).rejects.toThrow();
+  for (wrong of [
+    { caseId: x.id },
+    { installationId: "bad" },
+    { ownerKey: "other" },
+    { currency: "EUR" },
+    { status: "pending" },
+    { amountCents: 101 },
+    { paymentId: "other" },
+  ])
+    await expect(care.completeExchange(finish)).rejects.toThrow();
+  wrong = {};
+  await Promise.all([
+    care.completeExchange(finish),
+    care.completeExchange(finish),
+  ]);
+  await expect(
+    care.completeExchange({ ...finish, replacementReference: "new" }),
+  ).rejects.toThrow();
+  await expect(open(0, "again")).rejects.toThrow();
+  await db
+    .update(variants)
+    .set({ inventory_quantity: 3 })
+    .where(eq(variants.id, "b"));
+  const down = await open(1, "downgrade");
+  await approve(down.id, 400);
+  await inspect(down.id, 1, false);
+  const reduce = { ...target(down.id), replacementReference: "fulfillment-2" };
+  await expect(
+    care.completeExchange({ ...reduce, replacementReference: "fulfillment-1" }),
+  ).rejects.toThrow();
+  const credits = await Promise.all(
+    Array.from({ length: 8 }, () => care.completeExchange(reduce)),
+  );
+  expect(new Set(credits.map((r) => r.credit.id)).size).toBe(1);
+  expect(credits[0].credit.balance_cents).toBe(100);
+  expect((await schema.auditGiftCards(db, { ownerKey })).evidence.matched).toBe(
+    1,
+  );
+  expect(await stock()).toEqual([1, 2]);
+  const nextUp = await open(2, "next-up");
+  await approve(nextUp.id);
+  await inspect(nextUp.id, 2, false);
+  await expect(
+    care.completeExchange({
+      ...finish,
+      caseId: nextUp.id,
+      replacementReference: "fulfillment-3",
+    }),
+  ).rejects.toThrow();
+  await care.completeExchange({
+    ...finish,
+    caseId: nextUp.id,
+    replacementReference: "fulfillment-3",
+    paymentId: "delta-2",
+  });
+  const even = await open(3, "even");
+  await approve(even.id, 500);
+  await inspect(even.id, 3, false);
+  await care.completeExchange({
+    ...target(even.id),
+    replacementReference: "even",
+  });
+  expect(await stock()).toEqual([1, 0]);
+  const r = await open(4, "return", "return");
+  const approveReturn = {
+    ownerKey,
+    caseId: r.id,
+    idempotencyKey: "approve",
+    expectedUpdatedAt: r.updated_at,
+    status: "approved",
+  };
+  await care.transition(approveReturn);
+  const refund = {
+    ownerKey,
+    caseId: r.id,
+    orderId: original.id,
+    requestedBy: "ops",
+    reason: "retained fee",
+    amountCents: 490,
+    idempotencyKey: "partial",
+  };
+  const partial = schema.createStorefrontOrderService({
+    db,
+    actionsEnabled: true,
+    refundPayment: async () => {
+      throw Error();
+    },
+    refundPaymentAmount: async (i) => ({
+      amountCents: i.amountCents,
+      status: "succeeded",
+      providerRefundId: "partial",
+    }),
+  });
+  await expect(partial.requestRefund(refund)).rejects.toThrow();
+  await inspect(r.id, 4);
+  await expect(
+    partial.requestRefund({ ...refund, amountCents: 501 }),
+  ).rejects.toThrow();
+  await expect(
+    partial.requestRefund({ ...refund, reason: " " }),
+  ).rejects.toThrow();
+  await partial.requestRefund(refund);
+  await care.addCustomerMessage({
+    ownerKey,
+    caseId: r.id,
+    accessToken: "token",
+    checkoutIntentId: id,
+    body: "hello",
+    idempotencyKey: "question",
+  });
+  expect((await care.getOwnerCase(ownerKey, r.id)).status).toBe("approved");
+  expect((await partial.runActionCycle("ops"))[0].status).toBe("complete");
+  await expect(open(4, "duplicate2")).rejects.toThrow();
+  expect(await stock()).toEqual([2, 0]);
+  const abandoned = await open(5, "abandoned", "return");
+  await care.transition({
+    ...approveReturn,
+    caseId: abandoned.id,
+    expectedUpdatedAt: abandoned.updated_at,
+  });
+  clock += 86400000 * 8;
+  expect((await care.auditReturns({ ownerKey })).evidence.conflicts).toBe(1);
+  await care.cancelReturn(target(abandoned.id));
+  expect((await care.auditReturns({ ownerKey })).evidence.conflicts).toBe(0);
+  const reopened = await open(5, "new", "return");
+  expect(reopened.lines).toEqual([{ lineIndex: 5, quantity: 1 }]);
+  await expect(
+    care.assignReturn({
+      ...target(reopened.id),
+      ownerKey: "other",
+      lines: reopened.lines,
+    }),
+  ).rejects.toThrow();
 }
 
 test(
@@ -1433,6 +1666,14 @@ async function giftScenario({
       },
     ],
   };
+  storefront.listings = [278, 500, 222].map((price, i) => ({
+    ...storefront.listings[0],
+    listing: {
+      ...storefront.listings[0].listing,
+      basePriceCents: price,
+      id: "listing" + i,
+    },
+  }));
   await db.insert(schema.commerceDiscounts).values({
     owner_key: ownerKey,
     code: "SAVE",
@@ -1453,7 +1694,11 @@ async function giftScenario({
         giftCard: { code: account.code, limitCents },
         discountCode: "SAVE",
         storefront,
-        lines: [{ listingId: "listing", variantId: "shirt", quantity: 2 }],
+        lines: storefront.listings.map(({ listing }) => ({
+          listingId: listing.id,
+          variantId: "shirt",
+          quantity: 1,
+        })),
         successUrl: "ok",
         cancelUrl: "cancel",
       },
@@ -1543,6 +1788,12 @@ async function giftScenario({
       };
     },
   });
+  const care = schema.createStorefrontAftercareService({
+    db,
+    enabled: true,
+    notify: async () => {},
+  });
+  let index = 0;
   const request = async (amountCents: number) => {
     const [entry] = await db
       .insert(schema.commerceStorefrontCases)
@@ -1557,6 +1808,25 @@ async function giftScenario({
         idempotency_key: crypto.randomUUID(),
       })
       .returning();
+    const lineIndex = index++;
+    const t = { ownerKey, caseId: entry.id, operatorId: "ops" };
+    expect((await care.auditReturns({ ownerKey })).evidence.conflicts).toBe(1);
+    const assigned = await care.assignReturn({
+      ...t,
+      lines: [{ lineIndex, quantity: 1 }],
+    });
+    expect(assigned.claim.valueCents).toBe(amountCents);
+    await care.transition({
+      ownerKey,
+      caseId: entry.id,
+      status: "approved",
+      expectedUpdatedAt: assigned.updated_at,
+      idempotencyKey: entry.id,
+    });
+    await expect(
+      care.inspectReturn({ ...t, lines: [{ lineIndex, restock: true }] }),
+    ).rejects.toThrow();
+    await care.inspectReturn({ ...t, lines: [{ lineIndex, restock: false }] });
     return {
       ownerKey,
       caseId: entry.id,

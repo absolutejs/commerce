@@ -18,7 +18,10 @@ export function auditLimit(input: BalancePage, invalid?: () => never) {
 }
 export function auditPage<
   T extends { matched: boolean },
-  K extends "gift-card-reconciliation" | "loyalty-reconciliation",
+  K extends
+    | "gift-card-reconciliation"
+    | "loyalty-reconciliation"
+    | "return-reconciliation",
 >(
   kind: K,
   observedAt: number,

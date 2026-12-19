@@ -72,6 +72,61 @@ webhooks are verified before persistence, deduplicated by provider event id,
 and transactionally record payment after checking the tenant, installation,
 session, amount, and currency. Only allocated orders enter fulfillment.
 
+### Migrating returns and exchanges in beta.75
+
+Pause aftercare writes and drain existing refund jobs. Back up the case and order tables. Generate and review the Drizzle migration for `commerce_storefront_cases`. Add nullable `claim` (jsonb), `exchange_card_id` (uuid), `exchange_payment_id` and `exchange_reference` (varchar 160), with merchant-scoped unique indexes on each reference. Apply before restarting. Use the same transactional PostgreSQL database for checkout, aftercare and orders.
+
+Run `care.auditReturns({ ownerKey })` from an enabled `createStorefrontAftercareService`. Follow `after: page.next` to null. Review historical refunds and actual receipts first. For each unassigned case call `care.assignReturn({ ownerKey, caseId, operatorId, lines })` with verified original units. Assign completed cases first. Resolved cases consume units without replaying refunds or stock changes. Old approvals require reapproval. Closed and rejected cases release units. Reconcile any historical closed case that actually paid out before enabling writes. The separate legacy `return_requests` inbox cannot authorize money or inventory changes. Reconcile those requests manually. Do not replay old restocks.
+
+```ts
+const care = createStorefrontAftercareService({
+  db,
+  enabled: true,
+  notify,
+  readExchangePayment,
+});
+const entry = await care.openCustomerCase({
+  ...customerAccess,
+  ownerKey,
+  kind: "return",
+  subject,
+  reason,
+  idempotencyKey,
+  lines: [{ lineIndex: 0, quantity: 1 }],
+});
+const target = { ownerKey, caseId: entry.id, operatorId };
+await care.transition({
+  ownerKey,
+  caseId: entry.id,
+  status: "approved",
+  expectedUpdatedAt: entry.updated_at,
+  idempotencyKey: approvalKey,
+});
+// After physical receipt and inspection of every claimed unit
+await care.inspectReturn({
+  ...target,
+  lines: [{ lineIndex: 0, restock: true }],
+});
+await orders.requestRefund({
+  ownerKey,
+  caseId: entry.id,
+  orderId: entry.order_id,
+  requestedBy: operatorId,
+  idempotencyKey: refundKey,
+  reason,
+});
+```
+
+Only fulfilled orders accept claims. Use distinct zero-based order line indexes. Open and resolved claims consume the corresponding units. Rejection or pre-inspection cancellation frees them. Use `cancelReturn(target)` for approved returns. Each inspected line requires an explicit boolean. Restock only original counted stock still managed under `deny`. Choose false for damaged goods and externally managed stock. Split units into separate claims if dispositions differ. Inspection is final. Zero-value returns close there.
+
+The cap allocates the discounted total, including captured card credit, proportionally across lines with whole-cent rounding. Omit the amount for the claim value. A smaller positive refund requires a reason and closes the whole claim on success. Provider-first refunds, original card restoration and loyalty reversals use the existing order worker.
+
+For an exchange, open with kind `exchange` and call `care.approveExchange({ ...target, storefront, lines: replacementCartLines })` with a trusted current storefront for the original merchant, catalog and currency. Match the unit count. Commerce reserves counted replacements by immediately subtracting from saleable stock under checkout locks. Holds persist until completion or `cancelExchange(target)` before inspection. Keep external and continue stock under host control. Reconcile inventory feeds with outstanding reservations.
+
+Inspect before settling. Read `approved.claim.exchange.differenceCents`. For a positive amount collect a separate payment with a stable case key. The host's read-only `readExchangePayment` must retrieve an authentic receipt from the original installation and independently extract the merchant, case, installation, payment ID, uppercase currency, paid status and exact amount. Never echo request fields as proof. Call `care.completeExchange({ ...target, replacementReference, paymentId })` using a unique durable fulfillment reference. Omit paymentId for equal or cheaper replacements. A downgrade returns one scoped gift card in `credit`. Deliver its bearer code privately. A retry with the same references returns the original result.
+
+Keep all operator methods behind authorization. The host owns charging, shipping and retry reconciliation. Allocate a stable fulfillment reference before completion and dispatch only after commit. The exchange settles the difference separately from the original order. It does not recalculate loyalty or issue another storefront order. Review disputes or returns on replacement shipments separately. Save only `auditReturns` page evidence for Doctor. The default stale approval threshold is seven days.
+
 ### Migrating loyalty in beta.73
 
 Stop every legacy points writer and referral job before upgrading. Back up and reconcile the email balances and historical rewards. Generate and review the Drizzle migration for `commerce_loyalty_accounts`, `commerce_loyalty_ledger`, their indexes and the nullable `commerce_checkout_intents.loyalty` snapshot. Keep the original `loyalty` table read-only. The legacy `Loyalty` and `NewLoyalty` types describe that archive. Use a transaction-capable PostgreSQL driver.
@@ -127,7 +182,7 @@ Use trusted owner and currency values. Card codes are globally unique bearer cre
 
 For durable checkout pass `giftCard: { code, limitCents: 400 }` to the payment service. The limit is optional. One code applies after the optional discount. The shared hold ends at the checkout or discount deadline. Confirmed failure releases it. The provider receives the remainder as net line prices and must support zero-total checkout when the card covers everything. The order records the provider amount in `amount_cents` and captured credit in `gift_card_cents`. After a late payment, `gift_card_review` means no debit or fulfillment occurred. Verify the original payment and available card balance and use authorized checkout recovery with `expectedGiftCardOrderId`, or cancel and refund. Review any remaining inventory hold separately.
 
-For a fulfilled order, call `requestRefund` with one approved return case and one stable key per refund. Omit `amountCents` for the remaining total. Provider funds return first. For a smaller provider portion configure `refundPaymentAmount` and pass the exact amount and action key to the gateway. Return the verified `amountCents`, `providerRefundId` and status. Poll an existing refund ID instead of creating a new one. The original full-charge `refundPayment` callback still handles an entire provider payment. A card-only restoration skips the provider. A pending or failed provider refund restores no credit. Review ambiguous outcomes before retrying quarantined actions. A retained success lets the worker retry only local restoration.
+For a fulfilled order, call `requestRefund` with one approved, inspected return case and one stable key per refund. Omit `amountCents` for the claim value. Provider funds return first. For a smaller provider portion configure `refundPaymentAmount` and pass the exact amount and action key to the gateway. Return the verified `amountCents`, `providerRefundId` and status. Poll an existing refund ID instead of creating a new one. The original full-charge `refundPayment` callback still handles an entire provider payment. A card-only restoration skips the provider. A pending or failed provider refund restores no credit. Review ambiguous outcomes before retrying quarantined actions. A retained success lets the worker retry only local restoration.
 
 Use `auditGiftCards(db, { ownerKey, limit: 25 })` and follow `after: page.next` to null. Check unassigned legacy cards separately. Save only `page.evidence` for Doctor. The audit compares scoped ledger totals and active holds with stored balances. It cannot verify historic activity before the opening entry.
 
@@ -270,7 +325,7 @@ owner and fleet views retain assignment, internal notes, public conversation,
 structured resolutions, optimistic transition fencing, and stable lifecycle
 events. Customer requests and notification delivery are separately gated.
 Signed payment dispute events correlate through the provider payment identity
-and upsert one case without exposing raw provider payloads. Approved full
+and upsert one case without exposing raw provider payloads. Approved and inspected
 returns can enqueue a distinct post-delivery refund action, so shipped-order
 refunds never run through fulfillment cancellation.
 

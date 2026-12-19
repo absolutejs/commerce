@@ -52,6 +52,7 @@ import type {
   FulfillmentOrderRequest,
 } from "../core/fulfillment";
 import type {
+  ReturnClaim,
   StorefrontCaseAttachment,
   StorefrontCaseAttachmentPurpose,
   StorefrontCaseAttachmentStatus,
@@ -783,6 +784,10 @@ export const commerceStorefrontOrderEvents = pgTable(
 export const commerceStorefrontCases = pgTable(
   "commerce_storefront_cases",
   {
+    claim: portableJsonb().$type<ReturnClaim>(),
+    exchange_card_id: uuid(),
+    exchange_reference: varchar({ length: 160 }),
+    exchange_payment_id: varchar({ length: 160 }),
     assigned_to: varchar({ length: 200 }),
     closed_at: timestamp({ precision: 3, withTimezone: true }),
     created_at: timestamp({ precision: 3, withTimezone: true })
@@ -807,6 +812,14 @@ export const commerceStorefrontCases = pgTable(
       .defaultNow(),
   },
   (table) => [
+    uniqueIndex("commerce_exchange_payment_idx").on(
+      table.owner_key,
+      table.exchange_payment_id,
+    ),
+    uniqueIndex("commerce_exchange_reference_idx").on(
+      table.owner_key,
+      table.exchange_reference,
+    ),
     uniqueIndex("commerce_storefront_cases_owner_idempotency_idx").on(
       table.owner_key,
       table.idempotency_key,

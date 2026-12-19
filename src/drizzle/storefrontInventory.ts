@@ -11,8 +11,13 @@ type Intent = typeof commerceCheckoutIntents.$inferSelect;
 
 // Called inside the intent transaction. All storefronts sharing a variant share
 // its stock. Lock in database order, then read holds in a fresh statement.
-async function allocation(db: CommerceDb, intent: Intent, now: () => Date) {
-  const demand = intent.quote.inventory!;
+type Demand = NonNullable<Intent["quote"]["inventory"]>;
+async function allocation(
+  db: CommerceDb,
+  demand: Demand,
+  now: () => Date,
+  excludeIntent?: string,
+) {
   const ids = demand.map((line) => line.variantId);
   const rows = await db
     .select({
@@ -35,7 +40,7 @@ async function allocation(db: CommerceDb, intent: Intent, now: () => Date) {
     .where(
       and(
         inArray(holds.variant_id, ids),
-        ne(holds.intent_id, intent.id),
+        excludeIntent ? ne(holds.intent_id, excludeIntent) : undefined,
         gt(holds.expires_at, timestamp),
       ),
     )
@@ -66,7 +71,12 @@ export async function reserveInventory(
   holdMs: number,
 ) {
   if (!intent.quote.inventory?.length) return;
-  const { enough, timestamp, ids } = await allocation(db, intent, now);
+  const { enough, timestamp, ids } = await allocation(
+    db,
+    intent.quote.inventory,
+    now,
+    intent.id,
+  );
   if (!enough) throw new StorefrontCartError("variant_unavailable");
   // Write a row version so a concurrent repeatable-read snapshot must retry.
   await db
@@ -124,10 +134,25 @@ export async function settleInventory(
   now: () => Date,
 ) {
   if (!intent.quote.inventory?.length) return true;
-  const { enough } = await allocation(db, intent, now);
+  const allocated = await takeInventory(
+    db,
+    intent.quote.inventory,
+    now,
+    intent.id,
+  );
   await releaseInventory(db, intent);
+  return allocated;
+}
+// Exchange approvals and checkout share the same row locks and availability calculation.
+export async function takeInventory(
+  db: CommerceDb,
+  demand: Demand,
+  now: () => Date,
+  excludeIntent?: string,
+) {
+  const { enough } = await allocation(db, demand, now, excludeIntent);
   if (!enough) return false;
-  for (const item of intent.quote.inventory) {
+  for (const item of demand) {
     await db
       .update(variants)
       .set({

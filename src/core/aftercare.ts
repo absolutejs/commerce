@@ -87,3 +87,16 @@ export type StorefrontCaseResolution = {
   orderActionId?: string;
   replacementReference?: string;
 };
+
+export type ReturnLine = { lineIndex: number; quantity: number };
+export type InspectionLine = { lineIndex: number; restock: boolean };
+export type ReturnClaim = {
+  lines: (ReturnLine & { units: number[] })[];
+  valueCents: number;
+  inspection?: { operatorId: string; lines: InspectionLine[] };
+  exchange?: {
+    operatorId: string;
+    replacement: import("./storefront").StorefrontCartQuote;
+    differenceCents: number;
+  };
+};

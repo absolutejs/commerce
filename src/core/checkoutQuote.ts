@@ -5,6 +5,9 @@ export const providerTotal = (quote: StorefrontCartQuote) =>
   quote.giftCard?.providerCents ??
   quote.discount?.totalCents ??
   quote.subtotalCents;
+export function apportionedCents(gross: number, net: number, subtotal: number) {
+  return Number((BigInt(gross) * BigInt(net)) / BigInt(subtotal));
+}
 // Allocate cumulative net cents proportionally. When a quantity cannot
 // divide evenly, split it between the two adjacent unit prices.
 export function checkoutLines(quote: StorefrontCartQuote) {
@@ -17,9 +20,10 @@ export function checkoutLines(quote: StorefrontCartQuote) {
         { ...base, amountCents: line.unitAmountCents, quantity: line.quantity },
       ];
     gross += line.amountCents;
-    const target = Number(
-      (BigInt(gross) * BigInt(providerTotal(quote))) /
-        BigInt(quote.subtotalCents),
+    const target = apportionedCents(
+      gross,
+      providerTotal(quote),
+      quote.subtotalCents,
     );
     const net = target - charged;
     charged = target;

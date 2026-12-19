@@ -5,6 +5,61 @@
 		{
 			"changes": [
 				{
+					"kind": "changed",
+					"summary": "Regenerate inferred Drizzle declarations with reordered fields and unchanged result members.",
+					"symbols": [
+						"issueGiftCard",
+						"assignGiftCard",
+						"createCompany",
+						"ensureLoyalty",
+						"assignLoyalty",
+						"redeemLoyalty",
+						"createGalleryItem",
+						"createGroupStore",
+						"createCatalog",
+						"upsertCatalogSource",
+						"upsertCatalogProduct",
+						"upsertProductVariant",
+						"upsertProductVariants",
+						"createCatalogListing",
+						"offerCatalogProduct",
+						"createStorefrontMerchandisingService",
+						"createStorefrontPaymentService"
+					]
+				},
+				{
+					"kind": "breaking",
+					"migration": {
+						"instruction": "Pause writes, drain actions, add case claim and exchange columns and unique indexes, assign legacy units and use inspected refunds and dedicated exchange operations as documented in the README.",
+						"manual": true
+					},
+					"summary": "Require fulfilled-order unit claims, physical inspection and a discounted refund cap for merchandise cases.",
+					"symbols": [
+						"createStorefrontAftercareService",
+						"createStorefrontOrderService",
+						"commerceStorefrontCases",
+						"commerceDrizzleSchema",
+						"StorefrontCase",
+						"recordStorefrontDispute"
+					]
+				},
+				{
+					"kind": "added",
+					"summary": "Reserve replacement inventory, verify upgrade receipts and issue scoped downgrade credit with aggregate return audits.",
+					"symbols": [
+						"ExchangePaymentReader",
+						"ReturnLine",
+						"InspectionLine",
+						"ReturnClaim"
+					]
+				}
+			],
+			"date": "2026-12-19",
+			"version": "0.40.1-beta.75"
+		},
+		{
+			"changes": [
+				{
 					"kind": "fixed",
 					"summary": "Resolve simultaneous loyalty enrollment by verified customer even when the referral code index conflicts first.",
 					"symbols": [

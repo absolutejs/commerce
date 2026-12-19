@@ -358,7 +358,16 @@ export const createStorefrontOrderService = (options: {
       if (returned && action.case_id) {
         await transaction
           .update(commerceStorefrontCases)
-          .set({ closed_at: now(), status: "resolved", updated_at: now() })
+          .set({
+            closed_at: now(),
+            status: "resolved",
+            resolution: {
+              kind: "refund",
+              note: "Refund completed",
+              orderActionId: action.id,
+            },
+            updated_at: now(),
+          })
           .where(
             and(
               eq(commerceStorefrontCases.id, action.case_id),
@@ -829,6 +838,9 @@ export const createStorefrontOrderService = (options: {
         );
         if (known) {
           if (
+            known.reason !== input.reason ||
+            known.requested_by !== input.requestedBy ||
+            known.type !== "post_delivery_refund" ||
             known.case_id !== input.caseId ||
             known.requested_cents !== (input.amountCents ?? null)
           )
@@ -856,7 +868,12 @@ export const createStorefrontOrderService = (options: {
             ),
           )
           .for("update");
-        if (!entry || (entry.resolution && entry.resolution.kind !== "refund"))
+        if (
+          !entry?.claim?.inspection ||
+          !input.reason.trim() ||
+          !input.requestedBy.trim() ||
+          (entry.resolution && entry.resolution.kind !== "refund")
+        )
           throw new StorefrontOrderError("refund_not_allowed");
         const cash =
           order.amount_cents -
@@ -868,10 +885,13 @@ export const createStorefrontOrderService = (options: {
           order.gift_card_cents -
           actions.reduce((sum, a) => sum + (a.credit_cents ?? 0), 0);
         const amount =
-          input.amountCents === undefined ? cash + credit : input.amountCents;
+          input.amountCents === undefined
+            ? entry.claim.valueCents
+            : input.amountCents;
         if (
           !Number.isSafeInteger(amount) ||
           amount <= 0 ||
+          amount > entry.claim.valueCents ||
           amount > cash + credit ||
           cash < 0 ||
           credit < 0

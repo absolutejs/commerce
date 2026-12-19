@@ -1,3 +1,13 @@
+import {
+  returnOperations,
+  allocateClaim,
+  lockReturnOrder,
+  merchandise,
+  sameClaim,
+  type ExchangePaymentReader,
+} from "./storefrontReturns";
+import type { ReturnLine } from "../core/aftercare";
+export type { ExchangePaymentReader } from "./storefrontReturns";
 import type {
   StorefrontCaseAttachment,
   StorefrontCaseKind,
@@ -87,6 +97,7 @@ const transitions: Record<StorefrontCaseStatus, StorefrontCaseStatus[]> = {
   rejected: ["open"],
   resolved: ["open"],
   under_review: [
+    "approved",
     "awaiting_customer",
     "awaiting_merchant",
     "resolved",
@@ -95,13 +106,23 @@ const transitions: Record<StorefrontCaseStatus, StorefrontCaseStatus[]> = {
 };
 
 const customerCase = ({
+  claim: _claim,
+  exchange_card_id: _card,
+  exchange_payment_id: _payment,
+  exchange_reference: _reference,
   assigned_to: _assignedTo,
   idempotency_key: _idempotencyKey,
   owner_key: _ownerKey,
   provider_case_id: _providerCaseId,
   requested_by: _requestedBy,
   ...entry
-}: StorefrontCase) => entry;
+}: StorefrontCase) => ({
+  ...entry,
+  lines: _claim?.lines.map(({ lineIndex, quantity }) => ({
+    lineIndex,
+    quantity,
+  })),
+});
 
 const customerMessage = ({
   author_ref: _authorRef,
@@ -134,6 +155,7 @@ export const emitStorefrontCaseEvent = (
 
 export const createStorefrontAftercareService = (options: {
   db: CommerceDb;
+  readExchangePayment?: ExchangePaymentReader;
   enabled?: boolean;
   leaseMs?: number;
   notificationsEnabled?: boolean;
@@ -186,6 +208,7 @@ export const createStorefrontAftercareService = (options: {
       .where(
         and(
           eq(commerceCheckoutIntents.id, access.checkoutIntentId),
+          eq(commerceStorefrontOrders.owner_key, ownerKey),
           eq(commerceCheckoutIntents.owner_key, ownerKey),
           eq(commerceCheckoutIntents.access_token_hash, accessTokenHash),
           eq(commerceStorefrontOrders.access_token_hash, accessTokenHash),
@@ -326,6 +349,7 @@ export const createStorefrontAftercareService = (options: {
   };
 
   return {
+    ...returnOperations(options.db, enabled, now, options.readExchangePayment),
     addCustomerMessage: async (input: {
       accessToken: string;
       attachments?: StorefrontCaseAttachment[];
@@ -355,7 +379,17 @@ export const createStorefrontAftercareService = (options: {
           await transaction
             .update(commerceStorefrontCases)
             .set({ status: "awaiting_merchant", updated_at: now() })
-            .where(eq(commerceStorefrontCases.id, caseEntry.id));
+            .where(
+              and(
+                eq(commerceStorefrontCases.id, caseEntry.id),
+                inArray(commerceStorefrontCases.status, [
+                  "open",
+                  "under_review",
+                  "awaiting_merchant",
+                  "awaiting_customer",
+                ]),
+              ),
+            );
           await emitStorefrontCaseEvent(transaction, {
             caseId: caseEntry.id,
             eventKey: `message:${result.message.id}`,
@@ -398,7 +432,17 @@ export const createStorefrontAftercareService = (options: {
           await transaction
             .update(commerceStorefrontCases)
             .set({ status: "awaiting_customer", updated_at: now() })
-            .where(eq(commerceStorefrontCases.id, caseEntry.id));
+            .where(
+              and(
+                eq(commerceStorefrontCases.id, caseEntry.id),
+                inArray(commerceStorefrontCases.status, [
+                  "open",
+                  "under_review",
+                  "awaiting_merchant",
+                  "awaiting_customer",
+                ]),
+              ),
+            );
           await emitStorefrontCaseEvent(transaction, {
             caseId: caseEntry.id,
             eventKey: `message:${message.id}`,
@@ -480,6 +524,7 @@ export const createStorefrontAftercareService = (options: {
       checkoutIntentId: string;
       idempotencyKey: string;
       kind: Exclude<StorefrontCaseKind, "dispute">;
+      lines?: ReturnLine[];
       ownerKey: string;
       reason: string;
       subject: string;
@@ -489,11 +534,39 @@ export const createStorefrontAftercareService = (options: {
         throw new StorefrontAftercareError("customer_case_kind_invalid");
       const order = await customerOrder(input.ownerKey, input);
       const caseEntry = await options.db.transaction(async (transaction) => {
+        if (
+          !input.idempotencyKey.trim() ||
+          (!merchandise(input.kind) && input.lines !== undefined)
+        )
+          throw new StorefrontAftercareError("case_identity_conflict");
+        let claim;
+        if (merchandise(input.kind)) {
+          const locked = await lockReturnOrder(
+            transaction,
+            input.ownerKey,
+            order.id,
+          );
+          const [prior] = await transaction
+            .select()
+            .from(commerceStorefrontCases)
+            .where(
+              and(
+                eq(commerceStorefrontCases.owner_key, input.ownerKey),
+                eq(
+                  commerceStorefrontCases.idempotency_key,
+                  input.idempotencyKey,
+                ),
+              ),
+            );
+          if (prior) return prior;
+          claim = await allocateClaim(transaction, locked, input.lines);
+        }
         const [created] = await transaction
           .insert(commerceStorefrontCases)
           .values({
             idempotency_key: input.idempotencyKey,
             kind: input.kind,
+            claim,
             order_id: order.id,
             owner_key: input.ownerKey,
             reason: input.reason,
@@ -543,6 +616,7 @@ export const createStorefrontAftercareService = (options: {
       });
       if (!caseEntry) throw new StorefrontAftercareError("case_not_found");
       if (
+        !sameClaim(caseEntry, input.lines) ||
         caseEntry.order_id !== order.id ||
         caseEntry.kind !== input.kind ||
         caseEntry.reason !== input.reason ||
@@ -627,6 +701,17 @@ export const createStorefrontAftercareService = (options: {
         )
         .limit(1);
       if (knownEvent) return current;
+      if (
+        merchandise(current.kind) &&
+        (!current.claim ||
+          terminalStatuses.includes(current.status as StorefrontCaseStatus) ||
+          current.status === "approved" ||
+          input.status === "resolved" ||
+          (input.status === "approved" &&
+            (current.kind !== "return" ||
+              (input.resolution && input.resolution.kind !== "refund"))))
+      )
+        throw new StorefrontAftercareError("case_transition_invalid");
       const currentStatus = current.status as StorefrontCaseStatus;
       if (!transitions[currentStatus].includes(input.status))
         throw new StorefrontAftercareError("case_transition_invalid");
@@ -643,9 +728,11 @@ export const createStorefrontAftercareService = (options: {
             closed_at: terminalStatuses.includes(input.status)
               ? timestamp
               : null,
-            ...(input.resolution !== undefined
-              ? { resolution: input.resolution }
-              : {}),
+            ...(merchandise(current.kind) && input.status === "approved"
+              ? { resolution: input.resolution ?? null }
+              : input.resolution !== undefined
+                ? { resolution: input.resolution }
+                : {}),
             status: input.status,
             updated_at: timestamp,
           })
@@ -653,6 +740,7 @@ export const createStorefrontAftercareService = (options: {
             and(
               eq(commerceStorefrontCases.id, current.id),
               eq(commerceStorefrontCases.owner_key, input.ownerKey),
+              eq(commerceStorefrontCases.status, current.status),
               eq(commerceStorefrontCases.updated_at, input.expectedUpdatedAt),
             ),
           )
