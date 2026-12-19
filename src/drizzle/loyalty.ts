@@ -410,3 +410,82 @@ export async function auditLoyalty(db: CommerceDb, s: BalancePage) {
     );
   });
 }
+
+// Restore the change in entitlement only. Uncollected points cancel debt,
+// recovered points were actually debited, and waived debt must never mint points.
+export async function restoreDisputeReward(
+  tx: CommerceDb,
+  o: Order,
+  caseId: string,
+  priorReversed: number,
+  won: number,
+  operatorId: string,
+) {
+  const [intent] = await tx
+    .select({ reward: intents.loyalty })
+    .from(intents)
+    .where(
+      and(eq(intents.id, o.intent_id), eq(intents.owner_key, o.owner_key)),
+    );
+  const r = intent?.reward;
+  if (!r) return;
+  const [original] = await tx
+    .select()
+    .from(ledger)
+    .where(
+      and(
+        eq(ledger.account_id, r.accountId),
+        eq(ledger.operation, "earn:" + o.id),
+      ),
+    );
+  if (!original) return;
+  const { account, parent } = await participants(tx, o, r);
+  const remaining = o.amount_cents + o.gift_card_cents - priorReversed;
+  async function restore(a: Account, n: number) {
+    if (!n) return;
+    const entries = await tx
+      .select()
+      .from(ledger)
+      .where(and(eq(ledger.order_id, o.id), eq(ledger.account_id, a.id)))
+      .for("update");
+    const loss = "refund:dispute:" + caseId;
+    const debts = entries
+      .filter(
+        (e) =>
+          (e.operation.startsWith("refund:dispute:") ||
+            e.operation.startsWith("refund:overlap:")) &&
+          e.shortfall > 0 &&
+          (!e.resolution || e.resolution === "waive"),
+      )
+      .sort(
+        (x, y) =>
+          Number(y.operation === loss) - Number(x.operation === loss) ||
+          y.created_at.getTime() - x.created_at.getTime(),
+      );
+    let credit = n;
+    for (const e of debts) {
+      if (!credit) break;
+      const offset = Math.min(credit, e.shortfall);
+      credit -= offset;
+      await tx
+        .update(ledger)
+        .set(
+          offset === e.shortfall
+            ? {
+                resolution: "won",
+                operator_id: operatorId,
+                resolved_at: new Date(),
+              }
+            : { shortfall: e.shortfall - offset },
+        )
+        .where(eq(ledger.id, e.id));
+    }
+    const debited = -entries
+      .filter((e) => /^(refund|recover|win):/.test(e.operation))
+      .reduce((sum, e) => sum + e.delta, 0);
+    if (credit > debited) reject();
+    await post(tx, a, "win:" + caseId, credit, { order_id: o.id });
+  }
+  await restore(account, earned(r, remaining + won) - earned(r, remaining));
+  if (!remaining && parent) await restore(parent, r.referralPoints);
+}

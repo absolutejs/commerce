@@ -1,3 +1,4 @@
+import { evidenceOpen } from "./storefrontDisputes";
 import type {
   StorefrontCaseAttachmentPurpose,
   StorefrontCaseEvidenceText,
@@ -581,7 +582,7 @@ export const createStorefrontAftercareEvidenceService = (options: {
       if (!evidenceEnabled)
         throw new StorefrontAftercareError("evidence_disabled");
       const caseEntry = await caseFor(input.ownerKey, input.caseId);
-      if (caseEntry.kind !== "dispute" || !caseEntry.provider_case_id)
+      if (!evidenceOpen(caseEntry, now()))
         throw new StorefrontAftercareError("evidence_not_supported");
       const attachmentIds = [...new Set(input.attachmentIds)].sort();
       const attachments = attachmentIds.length
@@ -799,6 +800,10 @@ export const createStorefrontAftercareEvidenceService = (options: {
           .where(
             and(
               eq(commerceStorefrontCases.kind, "dispute"),
+              inArray(commerceStorefrontCases.provider_status, [
+                "needs_response",
+                "warning_needs_response",
+              ]),
               isNotNull(commerceStorefrontCases.due_at),
               lte(
                 commerceStorefrontCases.due_at,
@@ -1039,19 +1044,32 @@ export const createStorefrontAftercareEvidenceService = (options: {
                 ),
               )
           : [];
-        if (attachments.length !== submission.attachment_ids.length) {
+        const open = evidenceOpen(
+          await caseFor(submission.owner_key, submission.case_id),
+          now(),
+        );
+        const owned = and(
+          eq(commerceStorefrontCaseEvidenceSubmissions.id, submission.id),
+          eq(commerceStorefrontCaseEvidenceSubmissions.status, "processing"),
+          eq(commerceStorefrontCaseEvidenceSubmissions.worker_id, workerId),
+          eq(
+            commerceStorefrontCaseEvidenceSubmissions.attempts,
+            submission.attempts,
+          ),
+        );
+        if (!open || attachments.length !== submission.attachment_ids.length) {
           await options.db
             .update(commerceStorefrontCaseEvidenceSubmissions)
             .set({
-              last_error: "A retained evidence attachment is no longer clean",
+              last_error: !open
+                ? "Dispute closed or evidence deadline passed"
+                : "A retained evidence attachment is no longer clean",
               lease_expires_at: null,
               status: "quarantined",
               updated_at: now(),
               worker_id: null,
             })
-            .where(
-              eq(commerceStorefrontCaseEvidenceSubmissions.id, submission.id),
-            );
+            .where(owned);
           results.push({ status: "quarantined", submissionId: submission.id });
           continue;
         }
@@ -1063,7 +1081,7 @@ export const createStorefrontAftercareEvidenceService = (options: {
             submission,
           });
           const status = result.submitted ? "submitted" : "staged";
-          await options.db
+          const [saved] = await options.db
             .update(commerceStorefrontCaseEvidenceSubmissions)
             .set({
               last_error: null,
@@ -1076,9 +1094,9 @@ export const createStorefrontAftercareEvidenceService = (options: {
               updated_at: now(),
               worker_id: null,
             })
-            .where(
-              eq(commerceStorefrontCaseEvidenceSubmissions.id, submission.id),
-            );
+            .where(owned)
+            .returning({ id: commerceStorefrontCaseEvidenceSubmissions.id });
+          if (!saved) continue;
           await emitStorefrontCaseEvent(options.db, {
             caseId: caseEntry.id,
             eventKey: `evidence:${submission.id}`,
@@ -1102,9 +1120,7 @@ export const createStorefrontAftercareEvidenceService = (options: {
               updated_at: now(),
               worker_id: null,
             })
-            .where(
-              eq(commerceStorefrontCaseEvidenceSubmissions.id, submission.id),
-            );
+            .where(owned);
           results.push({ status: "quarantined", submissionId: submission.id });
         }
       }

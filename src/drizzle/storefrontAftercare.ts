@@ -1,4 +1,14 @@
 import {
+  exposure,
+  disputeOperations,
+  type DisputeReader,
+} from "./storefrontDisputes";
+export {
+  recordStorefrontDispute,
+  type DisputeReader,
+  type DisputeAccounting,
+} from "./storefrontDisputes";
+import {
   returnOperations,
   allocateClaim,
   lockReturnOrder,
@@ -14,7 +24,7 @@ import type {
   StorefrontCaseResolution,
   StorefrontCaseStatus,
 } from "../core/aftercare";
-import type { PaymentDispute } from "../core/payment";
+
 import { and, asc, desc, eq, inArray, isNull, lte, or } from "drizzle-orm";
 import type { CommerceDb } from "./queries";
 import {
@@ -106,6 +116,7 @@ const transitions: Record<StorefrontCaseStatus, StorefrontCaseStatus[]> = {
 };
 
 const customerCase = ({
+  dispute: _dispute,
   claim: _claim,
   exchange_card_id: _card,
   exchange_payment_id: _payment,
@@ -155,6 +166,7 @@ export const emitStorefrontCaseEvent = (
 
 export const createStorefrontAftercareService = (options: {
   db: CommerceDb;
+  readDispute?: DisputeReader;
   readExchangePayment?: ExchangePaymentReader;
   enabled?: boolean;
   leaseMs?: number;
@@ -349,6 +361,7 @@ export const createStorefrontAftercareService = (options: {
   };
 
   return {
+    ...disputeOperations(options.db, enabled, options.readDispute),
     ...returnOperations(options.db, enabled, now, options.readExchangePayment),
     addCustomerMessage: async (input: {
       accessToken: string;
@@ -559,6 +572,11 @@ export const createStorefrontAftercareService = (options: {
               ),
             );
           if (prior) return prior;
+          if (
+            input.kind === "exchange" &&
+            (await exposure(transaction, order.id)).held
+          )
+            throw new StorefrontAftercareError("case_transition_invalid");
           claim = await allocateClaim(transaction, locked, input.lines);
         }
         const [created] = await transaction
@@ -689,6 +707,8 @@ export const createStorefrontAftercareService = (options: {
     }) => {
       if (!enabled) throw new StorefrontAftercareError("aftercare_disabled");
       const current = await caseFor(input.ownerKey, input.caseId);
+      if (current.kind === "dispute")
+        throw new StorefrontAftercareError("case_transition_invalid");
       const eventKey = `transition:${input.idempotencyKey}`;
       const [knownEvent] = await options.db
         .select({ id: commerceStorefrontCaseEvents.id })
@@ -779,108 +799,4 @@ export const createStorefrontAftercareService = (options: {
       });
     },
   };
-};
-
-export const recordStorefrontDispute = async (
-  db: CommerceDb,
-  input: {
-    dispute: PaymentDispute;
-    eventId: string;
-    orderId: string;
-    ownerKey: string;
-  },
-) => {
-  const status: StorefrontCaseStatus = [
-    "closed",
-    "lost",
-    "prevented",
-    "warning_closed",
-    "won",
-  ].includes(input.dispute.status)
-    ? "resolved"
-    : input.dispute.status.includes("review")
-      ? "under_review"
-      : "awaiting_merchant";
-  const [created] = await db
-    .insert(commerceStorefrontCases)
-    .values({
-      due_at: input.dispute.evidenceDueAt,
-      idempotency_key: `dispute:${input.dispute.providerDisputeId}`,
-      kind: "dispute",
-      order_id: input.orderId,
-      owner_key: input.ownerKey,
-      provider_case_id: input.dispute.providerDisputeId,
-      provider_status: input.dispute.status,
-      reason: input.dispute.reason,
-      requested_by: "payment-provider",
-      status,
-      subject: `Payment dispute: ${input.dispute.reason}`,
-    })
-    .onConflictDoNothing()
-    .returning();
-  const [known] = created
-    ? []
-    : await db
-        .select()
-        .from(commerceStorefrontCases)
-        .where(
-          and(
-            eq(commerceStorefrontCases.owner_key, input.ownerKey),
-            eq(commerceStorefrontCases.kind, "dispute"),
-            eq(
-              commerceStorefrontCases.provider_case_id,
-              input.dispute.providerDisputeId,
-            ),
-          ),
-        )
-        .limit(1);
-  const caseEntry = created ?? known;
-  if (!caseEntry) throw new StorefrontAftercareError("case_not_found");
-  const [updated] = created
-    ? [created]
-    : await db
-        .update(commerceStorefrontCases)
-        .set({
-          due_at: input.dispute.evidenceDueAt,
-          provider_status: input.dispute.status,
-          status,
-          updated_at: new Date(),
-        })
-        .where(eq(commerceStorefrontCases.id, caseEntry.id))
-        .returning();
-  const result = updated ?? caseEntry;
-  await emitStorefrontCaseEvent(db, {
-    caseId: result.id,
-    eventKey: `provider:${input.eventId}`,
-    kind: created ? "dispute_opened" : "dispute_updated",
-    orderId: input.orderId,
-    ownerKey: input.ownerKey,
-    payload: {
-      amountCents: input.dispute.amountCents,
-      currency: input.dispute.currency,
-      providerStatus: input.dispute.status,
-    },
-  });
-  if (terminalStatuses.includes(status))
-    await db
-      .update(commerceStorefrontCaseEscalations)
-      .set({
-        lease_expires_at: null,
-        next_promotion_at: null,
-        resolved_at: new Date(),
-        status: "resolved",
-        updated_at: new Date(),
-        worker_id: null,
-      })
-      .where(
-        and(
-          eq(commerceStorefrontCaseEscalations.case_id, result.id),
-          inArray(commerceStorefrontCaseEscalations.status, [
-            "open",
-            "promoted",
-          ]),
-        ),
-      );
-
-  return result;
 };

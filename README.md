@@ -72,6 +72,43 @@ webhooks are verified before persistence, deduplicated by provider event id,
 and transactionally record payment after checking the tenant, installation,
 session, amount, and currency. Only allocated orders enter fulfillment.
 
+### Migrating disputes in beta.76
+
+Pause payment, refund, evidence and fulfillment workers. Reconcile in-flight external operations. Back up the tables and add nullable `dispute jsonb` to `commerce_storefront_cases` through your Drizzle migration. Keep previous case and action history. Run `care.auditDisputes({ownerKey})` and follow `after: page.next` to null. Every legacy dispute without an accounting snapshot blocks the order until an authorized review. Reconcile historical adjustments made outside Commerce before applying any loss. Resume only with updated workers and a transaction-capable PostgreSQL driver.
+
+Use verified payment events. Subscribe to the dispute lifecycle and monitor failed webhook receipts, especially missing or ambiguous order links. Each dispute must match a single payment on the original owner and installation. Use the signed webhook path for normal ingestion. The lower-level `recordStorefrontDispute` trusts its caller to authenticate the event. Generic case transitions cannot settle provider disputes. Customer messages, support and evidence remain available subject to their usual permissions and deadlines.
+
+```ts
+const care = createStorefrontAftercareService({
+  db,
+  enabled: true,
+  notify,
+  readDispute: async ({ ownerKey, installationId, providerDisputeId }) => {
+    // Resolve a trusted gateway with the original merchant credentials.
+    const gateway = await paymentForOwner(ownerKey, installationId);
+    return gateway.readDispute(providerDisputeId);
+  },
+});
+await care.reviewDispute({
+  ownerKey,
+  caseId,
+  operatorId,
+  expectedStatus: "lost",
+  expectedAmountCents: 500,
+  netLossCents: 300,
+});
+```
+
+Use Stripe adapter beta.19 or a provider reader that independently retrieves the current normalized dispute. The example assumes 200 cents of verified overlap. Confirm the principal still lost after overlapping refunds or exchanges. Exclude fees. Supply zero net loss for a win. Derive the owner and operator from an authenticated session, restrict reviews to authorized staff and never echo user input as a provider lookup. The reader must use the original account and environment. Review checks identity, currency, amount and status again under the order lock. Retries cannot increase an already recorded loss.
+
+Active and unresolved cases pause refunds, cancellation, exchanges and new fulfillment submissions. Already submitted shipments can still be reconciled. An isolated loss counts once and reverses points on remaining spend. Overlaps, oversized amounts and multiple losses require review before applying the additional loss. A confirmed net loss allows inspected refunds up to the remaining provider and gift card funds. Fulfillment, exchanges and cancellation stay blocked for a lost dispute. A dispute never issues money, gift cards or stock adjustments by itself.
+
+If a pending refund exceeds the remaining provider funds, review the action and supply its exact `withdrawPendingRefundId` with the loss confirmation. Only an unattempted request can be withdrawn. Create a replacement using a new key and an explicit amount. Investigate any attempted, pending-provider or quarantined operation at the gateway before retrying. A local hold cannot recall an external call already in flight.
+
+A win after a loss requires `reviewDispute` with a fresh provider read and explicit operator confirmation. Earned points are recalculated on net spend. Outstanding dispute shortfalls offset the restoration. Waived shortfalls never mint points. A verified win releases the hold when no other dispute blocks the order. Review paused actions before resuming.
+
+Queue evidence only during a response window. The worker rechecks the deadline and case before dispatch and quarantines unsent evidence once the window closes. Configure alerts and check overdue cases independently. Save only `auditDisputes` page evidence for Doctor. An active case requires review even before the deadline.
+
 ### Migrating returns and exchanges in beta.75
 
 Pause aftercare writes and drain existing refund jobs. Back up the case and order tables. Generate and review the Drizzle migration for `commerce_storefront_cases`. Add nullable `claim` (jsonb), `exchange_card_id` (uuid), `exchange_payment_id` and `exchange_reference` (varchar 160), with merchant-scoped unique indexes on each reference. Apply before restarting. Use the same transactional PostgreSQL database for checkout, aftercare and orders.

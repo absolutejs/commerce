@@ -21,7 +21,8 @@ export function auditPage<
   K extends
     | "gift-card-reconciliation"
     | "loyalty-reconciliation"
-    | "return-reconciliation",
+    | "return-reconciliation"
+    | "dispute-reconciliation",
 >(
   kind: K,
   observedAt: number,

@@ -1,3 +1,4 @@
+import { exposure, undisputed } from "./storefrontDisputes";
 import { reverseReward } from "./loyalty";
 import { restoreGift } from "./giftCards";
 import { createHash } from "node:crypto";
@@ -182,6 +183,13 @@ export const createStorefrontOrderService = (options: {
         and(
           inArray(commerceStorefrontOrderActions.status, ["pending", "retry"]),
           or(
+            undisputed(commerceStorefrontOrderActions.order_id),
+            and(
+              eq(commerceStorefrontOrderActions.type, "post_delivery_refund"),
+              undisputed(commerceStorefrontOrderActions.order_id, true),
+            ),
+          ),
+          or(
             isNull(commerceStorefrontOrderActions.next_attempt_at),
             lte(commerceStorefrontOrderActions.next_attempt_at, timestamp),
           ),
@@ -326,14 +334,15 @@ export const createStorefrontOrderService = (options: {
           (a.credit_cents ?? 0),
         0,
       );
+      const { loss } = await exposure(transaction, order.id);
       const total = order.amount_cents + order.gift_card_cents;
-      if (refunded > total)
+      if (refunded + loss > total)
         throw new StorefrontOrderError("refund_not_allowed");
       await reverseReward(
         transaction,
         order,
-        action.id,
-        refunded,
+        loss ? "overlap:" + action.id : action.id,
+        refunded + loss,
         (action.provider_cents ?? order.amount_cents) +
           (action.credit_cents ?? 0),
       );
@@ -404,6 +413,33 @@ export const createStorefrontOrderService = (options: {
     try {
       if (retained?.status === "succeeded")
         return await completeRefund(action, retained);
+      const dispute = await exposure(options.db, order.id);
+      if (
+        dispute.refundHeld ||
+        (dispute.held && action.type !== "post_delivery_refund")
+      )
+        throw new StorefrontOrderError("refund_not_allowed");
+      if (dispute.loss) {
+        const prior = await options.db
+          .select()
+          .from(commerceStorefrontOrderActions)
+          .where(
+            and(
+              eq(commerceStorefrontOrderActions.order_id, order.id),
+              eq(commerceStorefrontOrderActions.status, "complete"),
+            ),
+          );
+        if (
+          (action.provider_cents ?? order.amount_cents) +
+            dispute.loss +
+            prior.reduce(
+              (n, a) => n + (a.provider_cents ?? order.amount_cents),
+              0,
+            ) >
+          order.amount_cents
+        )
+          throw new StorefrontOrderError("refund_not_allowed");
+      }
       const request = {
         idempotencyKey: action.id,
         installationId: order.installation_id,
@@ -470,6 +506,16 @@ export const createStorefrontOrderService = (options: {
 
   const runAction = async (action: StorefrontOrderAction) => {
     const order = await orderFor(action.owner_key, action.order_id);
+    if (
+      action.type !== "post_delivery_refund" &&
+      (await exposure(options.db, order.id)).held
+    ) {
+      await releaseAction(action, {
+        status: "quarantined",
+        last_error: "Review payment dispute before cancellation",
+      });
+      return { actionId: action.id, status: "quarantined" as const };
+    }
     if (action.type === "post_delivery_refund") return refund(action, order);
     if (
       action.phase === "fulfillment_cancelled" ||
@@ -729,6 +775,8 @@ export const createStorefrontOrderService = (options: {
       if (!actionsEnabled) throw new StorefrontOrderError("action_disabled");
       return options.db.transaction(async (tx) => {
         const order = await orderFor(input.ownerKey, input.orderId, tx);
+        if ((await exposure(tx, order.id)).held)
+          throw new StorefrontOrderError("cancellation_not_allowed");
         if (
           (
             await tx
@@ -829,11 +877,12 @@ export const createStorefrontOrderService = (options: {
       if (!actionsEnabled) throw new StorefrontOrderError("action_disabled");
       return options.db.transaction(async (tx) => {
         const order = await orderFor(input.ownerKey, input.orderId, tx);
-        const actions = await tx
+        const history = await tx
           .select()
           .from(commerceStorefrontOrderActions)
           .where(eq(commerceStorefrontOrderActions.order_id, order.id));
-        const known = actions.find(
+        const actions = history.filter((a) => a.status !== "withdrawn");
+        const known = history.find(
           (a) => a.idempotency_key === input.idempotencyKey,
         );
         if (known) {
@@ -875,8 +924,12 @@ export const createStorefrontOrderService = (options: {
           (entry.resolution && entry.resolution.kind !== "refund")
         )
           throw new StorefrontOrderError("refund_not_allowed");
+        const dispute = await exposure(tx, order.id);
+        if (dispute.refundHeld)
+          throw new StorefrontOrderError("refund_not_allowed");
         const cash =
           order.amount_cents -
+          dispute.loss -
           actions.reduce(
             (sum, a) => sum + (a.provider_cents ?? order.amount_cents),
             0,

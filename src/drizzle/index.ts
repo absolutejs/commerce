@@ -784,6 +784,8 @@ export const commerceStorefrontOrderEvents = pgTable(
 export const commerceStorefrontCases = pgTable(
   "commerce_storefront_cases",
   {
+    dispute:
+      portableJsonb().$type<import("./storefrontDisputes").DisputeAccounting>(),
     claim: portableJsonb().$type<ReturnClaim>(),
     exchange_card_id: uuid(),
     exchange_reference: varchar({ length: 160 }),

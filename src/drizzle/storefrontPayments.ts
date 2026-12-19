@@ -1,3 +1,4 @@
+import { exposure } from "./storefrontDisputes";
 import { award, snapshotReward, type LoyaltyReward } from "./loyalty";
 import {
   reserveDiscount,
@@ -357,7 +358,7 @@ export const createStorefrontPaymentService = (options: {
     if (known && verified.kind === "dispute")
       return { duplicate: true, status: "retained" };
     if (verified.kind === "dispute") {
-      const [order] = await options.db
+      const [order, ambiguous] = await options.db
         .select()
         .from(commerceStorefrontOrders)
         .where(
@@ -370,8 +371,9 @@ export const createStorefrontPaymentService = (options: {
             ),
           ),
         )
-        .limit(1);
-      if (!order) throw new StorefrontPaymentError("payment_event_invalid");
+        .limit(2);
+      if (!order || ambiguous)
+        throw new StorefrontPaymentError("payment_event_invalid");
 
       return options.db.transaction(async (transaction) => {
         const [accepted] = await transaction
@@ -2032,7 +2034,8 @@ export const createStorefrontPaymentReconciliation = (options: {
             : gift
               ? intent.quote.giftCard
               : intent.quote.inventory?.length;
-          if (jobs.length || !matches) return "conflict";
+          if ((await exposure(tx, order.id)).held || jobs.length || !matches)
+            return "conflict";
           if (
             !action ||
             !(discount

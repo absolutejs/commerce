@@ -6,6 +6,55 @@
 			"changes": [
 				{
 					"kind": "changed",
+					"summary": "Match verified disputes to one payment and installation and block fulfillment recovery under dispute.",
+					"symbols": [
+						"PaymentProvider",
+						"createStorefrontPaymentService",
+						"createStorefrontPaymentReconciliation"
+					]
+				},
+				{
+					"kind": "breaking",
+					"migration": {
+						"instruction": "Drain existing workers, add the case dispute JSON column, reconcile old cases with a trusted provider reader and use the migration instructions in the README.",
+						"manual": true
+					},
+					"summary": "Pause irreversible actions for disputed payments, enforce evidence deadlines and require verified review of overlapping losses and late wins.",
+					"symbols": [
+						"createStorefrontAftercareService",
+						"recordStorefrontDispute",
+						"createStorefrontAftercareEvidenceService",
+						"createStorefrontOrderService",
+						"createStorefrontFulfillmentService",
+						"commerceStorefrontCases",
+						"commerceDrizzleSchema",
+						"StorefrontCase"
+					]
+				},
+				{
+					"kind": "changed",
+					"summary": "Regenerate inferred Drizzle event declarations with reordered fields.",
+					"symbols": [
+						"emitStorefrontOrderEvent",
+						"emitStorefrontCaseEvent"
+					]
+				},
+				{
+					"kind": "added",
+					"summary": "Track net chargebacks, restore loyalty on confirmed wins and audit open disputes.",
+					"symbols": [
+						"DisputeReader",
+						"DisputeAccounting"
+					]
+				}
+			],
+			"date": "2026-12-19",
+			"version": "0.40.1-beta.76"
+		},
+		{
+			"changes": [
+				{
+					"kind": "changed",
 					"summary": "Regenerate inferred Drizzle declarations with reordered fields and unchanged result members.",
 					"symbols": [
 						"issueGiftCard",

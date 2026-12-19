@@ -1,3 +1,4 @@
+import { exposure, undisputed } from "./storefrontDisputes";
 import type {
   FulfillmentOrder,
   FulfillmentOrderRequest,
@@ -210,6 +211,7 @@ export const createStorefrontFulfillmentService = (options: {
       .from(commerceStorefrontFulfillmentJobs)
       .where(
         and(
+          or(eq(jobs.status, "submitted"), undisputed(jobs.order_id)),
           inArray(commerceStorefrontFulfillmentJobs.status, [
             "pending",
             "retry",
@@ -928,13 +930,23 @@ export const createStorefrontFulfillmentService = (options: {
           .limit(1)
           .for("share");
         if (!paid) throw new StorefrontFulfillmentError("order_invalid");
+        if ((await exposure(tx, paid.id)).held) return [];
         return tx
           .update(jobs)
           .set({ installation_id: installed.id, request, updated_at: now() })
           .where(held(job))
           .returning();
       });
-      if (!reserved) throw new StorefrontFulfillmentError("stale_job");
+      if (!reserved) {
+        if ((await exposure(options.db, order.id)).held) {
+          await release(job, {
+            status: "retry",
+            last_error: "Payment dispute pending",
+          });
+          return { jobId: job.id, status: "retry" as const };
+        }
+        throw new StorefrontFulfillmentError("stale_job");
+      }
       try {
         return await retainResult(
           reserved,

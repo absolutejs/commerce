@@ -31,6 +31,7 @@ async function setup(
     events,
     schema.commerceStorefrontOrderActions,
     schema.commerceStorefrontCases,
+    schema.commerceStorefrontCaseEvidenceSubmissions,
     schema.commerceStorefrontCaseMessages,
     schema.commerceStorefrontCaseEscalations,
     schema.commerceStorefrontCaseEvents,
@@ -713,6 +714,7 @@ if (process.env.COMMERCE_TEST_PG_SOCKET)
     discountScenario,
     giftScenario,
     loyaltyScenario,
+    disputeScenario,
   ])
     test(
       scenario.name + " across eight PostgreSQL connections",
@@ -2109,4 +2111,330 @@ async function loyaltyScenario({
   expect(audit.evidence.conflicts).toBe(1);
   expect(JSON.stringify(audit.evidence)).not.toContain("PRIVATE");
   await expect(spend("drift")).rejects.toThrow();
+}
+
+test(
+  "dispute loss is monotonic and a verified late win restores debits exactly once",
+  () => fixture(disputeScenario),
+  30000,
+);
+async function disputeScenario({
+  db,
+  ownerKey,
+  installationId,
+  checkoutIntentId,
+  intents,
+  orders,
+}: Awaited<ReturnType<typeof setup>>) {
+  const customer = { ownerKey, currency: "USD", customerId: "buyer" },
+    parent = { ...customer, customerId: "parent" };
+  await schema.ensureLoyalty(db, { ...parent, referralCode: "parent" });
+  const account = await schema.ensureLoyalty(db, {
+    ...customer,
+    referralCode: "buyer",
+    referredBy: "parent",
+  });
+  const points = async (c = customer) =>
+    (await schema.getLoyalty(db, c)).points;
+  const payments = createStorefrontPaymentService({
+    db,
+    enabled: true,
+    credentialAvailable: async () => true,
+    paymentFor: async () => ({ verifyEvent: async (p) => JSON.parse(p) }),
+  });
+  const deliver = (event: any) =>
+    payments.processWebhook({
+      installationId,
+      ownerKey,
+      payload: JSON.stringify(event),
+      signature: "test",
+    });
+  async function purchase(id: string, session: string, payment: string) {
+    await db
+      .update(intents)
+      .set({
+        loyalty: {
+          accountId: account.id,
+          unitCents: 100,
+          pointsPerUnit: 2,
+          referralPoints: 5,
+        },
+      })
+      .where(eq(intents.id, id));
+    await deliver({
+      kind: "checkout",
+      checkout: {
+        id: "paid-" + id,
+        type: "checkout.session.completed",
+        isComplete: true,
+        isFailed: false,
+        session: {
+          id: session,
+          paymentStatus: "paid",
+          paymentReferenceId: payment,
+          metadata: { ownerKey, checkoutIntentId: id },
+          amountTotalCents: 500,
+          currency: "USD",
+        },
+      },
+    });
+    return (await db.select().from(orders).where(eq(orders.intent_id, id)))[0];
+  }
+  const o = await purchase(checkoutIntentId, "cs_test", "pi_one");
+  const d = {
+    amountCents: 500,
+    currency: "USD",
+    providerPaymentId: "pi_one",
+    providerDisputeId: "dp_one",
+    reason: "other",
+    evidenceDueAt: new Date(Date.now() + 3600000),
+  };
+  const send = (status: string, overrides = {}, id = crypto.randomUUID()) =>
+    deliver({
+      kind: "dispute",
+      type: "charge.dispute.updated",
+      id,
+      dispute: { ...d, status, ...overrides },
+    });
+  let live = { ...d, status: "lost" };
+  const care = schema.createStorefrontAftercareService({
+    enabled: true,
+    db,
+    notify: async () => {},
+    readDispute: async (s) => {
+      expect(s.installationId).toBe(installationId);
+      return live;
+    },
+  });
+  const audit = () => care.auditDisputes({ ownerKey });
+  const actions = schema.createStorefrontOrderService({
+    db,
+    actionsEnabled: true,
+    refundPayment: async () => {
+      throw Error("unexpected");
+    },
+    refundPaymentAmount: async (i) => ({
+      amountCents: i.amountCents,
+      providerRefundId: "re",
+      status: "succeeded",
+    }),
+  });
+  const race = await Promise.all(
+    Array.from({ length: 8 }, () => send("needs_response")),
+  );
+  expect(race).toHaveLength(8);
+  const [c] = await db.select().from(schema.commerceStorefrontCases);
+  const entry = () => care.getOwnerCase(ownerKey, c.id);
+  expect(c.due_at.getTime()).toBe(d.evidenceDueAt.getTime());
+  expect((await audit()).evidence.conflicts).toBe(1);
+  const { options, submitted } = fulfillmentOptions(db);
+  expect(
+    await createStorefrontFulfillmentService(options).runCycle("worker"),
+  ).toHaveLength(0);
+  expect(submitted()).toBe(0);
+  const t = {
+    ownerKey,
+    caseId: c.id,
+    operatorId: "ops",
+    expectedAmountCents: 500,
+    netLossCents: 0,
+    expectedStatus: "won",
+  };
+  await expect(
+    actions.requestCancellation({
+      ownerKey,
+      orderId: o.id,
+      requestedBy: "ops",
+      reason: "cancel",
+      idempotencyKey: "cancel",
+    }),
+  ).rejects.toThrow();
+  await expect(
+    care.transition({
+      ...t,
+      expectedUpdatedAt: c.updated_at,
+      idempotencyKey: "force",
+      status: "closed",
+    }),
+  ).rejects.toThrow();
+  await expect(send("lost", { currency: "EUR" })).rejects.toThrow();
+  await expect(send("lost", { amountCents: 499 })).rejects.toThrow();
+  let clock = Date.now(),
+    submissions = 0;
+  const evidence = schema.createStorefrontAftercareEvidenceService({
+    db,
+    evidenceEnabled: true,
+    now: () => new Date(clock),
+    submitEvidence: async () => {
+      submissions++;
+      throw Error();
+    },
+  });
+  const proof = {
+    caseId: c.id,
+    ownerKey,
+    attachmentIds: [],
+    submit: true,
+    evidence: { productDescription: "test" },
+    idempotencyKey: "test",
+  };
+  await evidence.queueEvidence(proof);
+  clock = d.evidenceDueAt.getTime();
+  await expect(
+    evidence.queueEvidence({ ...proof, idempotencyKey: "after" }),
+  ).rejects.toThrow();
+  expect((await evidence.runEvidenceCycle("evidence"))[0].status).toBe(
+    "quarantined",
+  );
+  expect(submissions).toBe(0);
+  await send("warning_closed");
+  expect((await entry()).provider_status).toBe("needs_response");
+  await send("under_review");
+  await send("needs_response");
+  expect((await entry()).provider_status).toBe("under_review");
+  await schema.redeemLoyalty(db, {
+    ...customer,
+    points: 6,
+    creditCents: 6,
+    idempotencyKey: "spend",
+  });
+  await schema.redeemLoyalty(db, {
+    ...parent,
+    points: 4,
+    creditCents: 4,
+    idempotencyKey: "spend",
+  });
+  await Promise.all(Array.from({ length: 8 }, () => send("lost")));
+  await send("needs_response");
+  expect((await entry()).dispute.lossCents).toBe(500);
+  expect(await points()).toBe(0);
+  expect(await points(parent)).toBe(0);
+  const reviews = await schema.reviewLoyalty(db, { ownerKey });
+  expect(reviews.map((r) => r.shortfall).sort()).toEqual([4, 6]);
+  await schema.resolveLoyaltyReview(db, {
+    ...parent,
+    reviewId: reviews.find((r) => r.customerId === "parent").id,
+    operatorId: "ops",
+    resolution: "waive",
+    expectedShortfall: 4,
+  });
+  await send("won");
+  expect(await points()).toBe(0);
+  await expect(care.reviewDispute(t)).rejects.toThrow();
+  live = { ...d, status: "won", providerPaymentId: "pi_other" };
+  await expect(care.reviewDispute(t)).rejects.toThrow();
+  live = { ...d, status: "won" };
+  await Promise.all(Array.from({ length: 8 }, () => care.reviewDispute(t)));
+  await send("lost");
+  expect(await points()).toBe(4);
+  expect(await points(parent)).toBe(1);
+  expect(await schema.reviewLoyalty(db, { ownerKey })).toHaveLength(0);
+  expect((await audit()).evidence.conflicts).toBe(0);
+  expect((await entry()).provider_status).toBe("won");
+  expect((await schema.auditLoyalty(db, { ownerKey })).evidence.conflicts).toBe(
+    0,
+  );
+  const [next] = await db
+    .insert(intents)
+    .values({
+      owner_key: ownerKey,
+      installation_id: installationId,
+      catalog_id: o.catalog_id,
+      idempotency_key: "second",
+      request_digest: "two",
+      status: "open",
+      cart: [],
+      quote: { subtotalCents: 500, currency: "USD", lines: [] },
+      provider_session_id: "cs_2",
+    })
+    .returning();
+  const second = await purchase(next.id, "cs_2", "pi_two");
+  await expect(send("lost", { providerPaymentId: "pi_two" })).rejects.toThrow();
+  await db
+    .update(orders)
+    .set({ status: "fulfilled" })
+    .where(eq(orders.id, second.id));
+  const request = async (amountCents: number) => {
+    const [item] = await db
+      .insert(schema.commerceStorefrontCases)
+      .values({
+        kind: "return",
+        owner_key: ownerKey,
+        order_id: second.id,
+        idempotency_key: crypto.randomUUID(),
+        reason: "r",
+        requested_by: "ops",
+        status: "approved",
+        subject: "r",
+        claim: {
+          lines: [],
+          valueCents: 500,
+          inspection: { operatorId: "ops", lines: [] },
+        },
+      })
+      .returning();
+    return {
+      caseId: item.id,
+      ownerKey,
+      orderId: second.id,
+      idempotencyKey: item.id,
+      reason: "r",
+      requestedBy: "ops",
+      amountCents,
+    };
+  };
+  const first = await request(500);
+  const pending = await actions.requestRefund(first);
+  const partial = {
+    ...d,
+    providerPaymentId: "pi_two",
+    providerDisputeId: "dp_two",
+    amountCents: 300,
+  };
+  await send("needs_response", partial);
+  expect(await actions.runActionCycle("refund")).toHaveLength(0);
+  await send("lost", partial);
+  const x = (
+    await db
+      .select()
+      .from(schema.commerceStorefrontCases)
+      .where(eq(schema.commerceStorefrontCases.provider_case_id, "dp_two"))
+  )[0];
+  expect(x.dispute.state).toBe("review");
+  expect(await points()).toBe(14);
+  const confirm = {
+    ...t,
+    caseId: x.id,
+    expectedStatus: "lost",
+    expectedAmountCents: 300,
+    netLossCents: 300,
+  };
+  live = { ...partial, status: "lost" };
+  await expect(care.reviewDispute(confirm)).rejects.toThrow();
+  await expect(
+    care.reviewDispute({ ...confirm, withdrawPendingRefundId: "wrong" }),
+  ).rejects.toThrow();
+  await care.reviewDispute({ ...confirm, withdrawPendingRefundId: pending.id });
+  await expect(actions.requestRefund(first)).rejects.toThrow();
+  await actions.requestRefund({
+    ...first,
+    idempotencyKey: "new",
+    amountCents: 100,
+  });
+  expect(await points()).toBe(8);
+  expect((await actions.runActionCycle("refund"))[0].status).toBe("complete");
+  expect(await points()).toBe(6);
+  const last = await request(101);
+  await expect(actions.requestRefund(last)).rejects.toThrow();
+  await actions.requestRefund({ ...last, amountCents: 100 });
+  expect((await actions.runActionCycle("refund"))[0].status).toBe("complete");
+  expect(await points()).toBe(4);
+  live = { ...partial, status: "won" };
+  await care.reviewDispute({
+    ...confirm,
+    expectedStatus: "won",
+    netLossCents: 0,
+  });
+  expect(await points()).toBe(10);
+  expect((await audit()).evidence.conflicts).toBe(0);
 }

@@ -1,3 +1,4 @@
+import { exposure } from "./storefrontDisputes";
 import { auditLimit, auditPage, type BalancePage } from "./balanceAudit";
 import { gt } from "drizzle-orm";
 import { isDeepStrictEqual } from "node:util";
@@ -99,6 +100,7 @@ export async function allocateClaim(
     !(migration?.status === "resolved" && o.status === "refunded")
   )
     invalid();
+
   const existing = await tx
     .select()
     .from(cases)
@@ -247,6 +249,13 @@ export function returnOperations(
         )
         .for("update");
       if (!c) invalid();
+      if (
+        c.kind === "exchange" &&
+        c.status !== "resolved" &&
+        kind !== "claim_assigned" &&
+        (await exposure(tx, o.id)).held
+      )
+        invalid();
       const update = await run(tx, c, o);
       if (!update) return c;
       const [result] = await tx

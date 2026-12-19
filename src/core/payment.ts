@@ -342,6 +342,7 @@ export type PaymentWebhookEndpointManager = {
 };
 
 export type PaymentProvider = {
+  readDispute?: (providerDisputeId: string) => Promise<PaymentDispute>;
   createCheckout(input: CreateCheckoutInput): Promise<CheckoutResult>;
   createCoupon(input: CreateCouponInput): Promise<string>;
   /** Fetch a session's current state (for return pages). */
