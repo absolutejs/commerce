@@ -639,7 +639,7 @@ If the provider response is lost, use reviewMembershipChange(db, scope, changeId
 
 ## Discounted plan changes and add-ons in beta.79
 
-Use Commerce Stripe beta.23 with Commerce beta.80. Keep the beta.78 tables and Billing 0.22. Drain old workers, expire unused previews and review in-flight schedules before upgrading. Older base-price previews can omit tax or add-ons. Reconcile them privately. No new tables are required. Keep verified item mappings in server configuration per installation. See the [Stripe adapter guide](https://github.com/absolutejs/commerce-adapters/tree/main/stripe#discounted-memberships-and-add-ons-in-beta22).
+Use Commerce Stripe beta.24 with Commerce beta.80. Keep the beta.78 tables and Billing 0.22. Drain old workers, expire unused previews and review in-flight schedules before upgrading. Older base-price previews can omit tax or add-ons. Reconcile them privately. Apply the beta.80 schema changes below. Keep verified item mappings in server configuration per installation. See the [Stripe adapter guide](https://github.com/absolutejs/commerce-adapters/tree/main/stripe#discounted-memberships-and-add-ons-in-beta22).
 
 Display the approved amount in minor units, currency, effective time and expiry. Where present, show membershipAmount, tax, exclusiveTax and discount. Tax includes both inclusive and exclusive amounts. Discounts already embedded in proration lines are reflected in the total and may have no separate discount amount. Preserve the complete quote including itemKey on confirmation. The key binds the item mapping, not customer identity. Authenticate each operation.
 
@@ -649,7 +649,7 @@ Only a paid membership line qualifies for an allowance. If a coupon covers the e
 
 ## Guarding renewals in beta.80
 
-**Breaking migration.** Use Commerce Stripe beta.23. Stop old membership writers. Add the nullable renewal_guard JSONB column on commerce_membership_accounts, the nullable operator JSONB column on commerce_membership_changes and the commerce_membership_collections table including both unique indexes from commerceDrizzleSchema. Preserve invoice history. Resolve in-flight plan changes and previous unpaid invoices before enrollment. Expire old quotes. No worker should use an old proposal to authorize a charge.
+**Breaking migration.** Use Commerce Stripe beta.24. Stop old membership writers. Add the nullable renewal_guard JSONB column on commerce_membership_accounts, the nullable operator JSONB column on commerce_membership_changes and the commerce_membership_collections table including both unique indexes from commerceDrizzleSchema. Preserve invoice history. Resolve in-flight plan changes and previous unpaid invoices before enrollment. Expire old quotes. No worker should use an old proposal to authorize a charge.
 
 Save the customer's explicit approval for the recurring maximum in minor units and the lowercase currency. This approval is separate from the initial purchase or upgrade proration. Supply renewal on bindMembership and every target. Do not derive consent from past spending. For each existing account, run enrollMembershipRenewals(db, scope, renewal, stripe) with that approval. Existing access still follows its verified period, but unguarded memberships cannot reconcile new paid periods. Run enrollment again with identical scope and limit to recover a lost binding response. Inspect failed migrations privately. An incomplete enrollment does not prove Stripe has stopped collection.
 
