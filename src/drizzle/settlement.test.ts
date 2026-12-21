@@ -3627,3 +3627,65 @@ async function selfScenario({
     self.cancellation({ version: await version(), mode: "resume" }),
   ).rejects.toThrow();
 }
+
+test("payment events and checkouts are recorded for the health checks", () =>
+  fixture(async ({ db, ownerKey, installationId, checkoutIntentId }) => {
+    const { clearCommerceHealthLog, createCommerceHealthChecks } =
+      await import("../health");
+    clearCommerceHealthLog();
+    let secretMatches = false;
+    const service = createStorefrontPaymentService({
+      db,
+      enabled: true,
+      credentialAvailable: async () => true,
+      paymentFor: async () => ({
+        verifyWebhook: async (payload: string) => {
+          if (!secretMatches)
+            throw Object.assign(
+              new Error("No signatures found matching the expected signature"),
+              { type: "StripeSignatureVerificationError" },
+            );
+          return JSON.parse(payload);
+        },
+      }),
+    });
+    const deliver = (id: string) =>
+      service.processWebhook({
+        ownerKey,
+        installationId,
+        signature: "fixture",
+        payload: JSON.stringify({
+          id,
+          type: "checkout.session.completed",
+          isComplete: true,
+          isFailed: false,
+          session: {
+            id: "cs_test",
+            paymentStatus: "paid",
+            metadata: { checkoutIntentId, ownerKey },
+            amountTotalCents: 500,
+            currency: "usd",
+          },
+        }),
+      });
+    const webhooks = async () =>
+      createCommerceHealthChecks({ graceMs: 0 })
+        .find((check) => check.name === "commerce_webhooks")!
+        .check();
+    // One forged request is someone else's, not this app failing.
+    await expect(deliver("forged")).rejects.toThrow();
+    expect((await webhooks()).status).toBe("pass");
+    await expect(deliver("forged-2")).rejects.toThrow();
+    await expect(deliver("forged-3")).rejects.toThrow();
+    const wrongSecret = await webhooks();
+    expect(wrongSecret.status).toBe("fail");
+    expect(wrongSecret.message).toBe(
+      "3 payment events in a row failed verification: the signatures don't match the signing secret",
+    );
+    secretMatches = true;
+    await deliver("real");
+    const fixed = await webhooks();
+    expect(fixed.status).toBe("pass");
+    expect(fixed.observed).toMatchObject({ applied: 1, verified: 1 });
+    clearCommerceHealthLog();
+  }));

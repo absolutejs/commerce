@@ -1,3 +1,8 @@
+import {
+  recordCommerceFailure,
+  recordCommerceSuccess,
+  watchCommerceProvider,
+} from "../healthLog";
 import { preserveSupplierStock } from "../core/inventoryRefresh";
 import { createHash, randomUUID } from "node:crypto";
 import {
@@ -286,6 +291,7 @@ export const synchronizeCatalogSource = async (input: {
   const now = input.now ?? (() => new Date());
   const startedAt = now();
   const generation = randomUUID();
+  const provider = watchCommerceProvider("catalog", input.provider);
   const leaseExpiresAt = new Date(startedAt.getTime() + SYNC_LEASE_MS);
   const pageSize = Math.min(
     MAX_PAGE_SIZE,
@@ -351,13 +357,13 @@ export const synchronizeCatalogSource = async (input: {
   const seenCursors = new Set<string>();
 
   try {
-    if (input.provider.listTaxonomy) {
-      const taxa = await input.provider.listTaxonomy();
+    if (provider.listTaxonomy) {
+      const taxa = await provider.listTaxonomy();
       await upsertTaxonomy(input.db, input.source.id, taxa, now());
       taxaSynced = taxa.length;
     }
     for (let pageNumber = 1; pageNumber <= maxPages; pageNumber += 1) {
-      const page = await input.provider.listProducts({
+      const page = await provider.listProducts({
         cursor,
         limit: pageSize,
       });
@@ -564,6 +570,7 @@ export const synchronizeCatalogSource = async (input: {
         })
         .where(eq(commerceCatalogSyncRuns.id, run.id)),
     ]);
+    recordCommerceSuccess("catalog", "sync");
 
     return {
       completedAt: completedAt.toISOString(),
@@ -576,6 +583,7 @@ export const synchronizeCatalogSource = async (input: {
       variantsSynced,
     };
   } catch (error) {
+    recordCommerceFailure("catalog", "sync", error);
     const code = safeErrorCode(error);
     const completedAt = now();
     await Promise.all([

@@ -1,3 +1,8 @@
+import {
+  recordCommerceFailure,
+  recordCommerceSuccess,
+  watchCommerceProvider,
+} from "../healthLog";
 import { exposure } from "./storefrontDisputes";
 import { award, snapshotReward, type LoyaltyReward } from "./loyalty";
 import {
@@ -313,6 +318,9 @@ export const createStorefrontPaymentService = (options: {
   const webhookReconciliationLeaseMs =
     options.webhookReconciliationLeaseMs ?? 60_000;
   const WEBHOOK_PROCESSING_STALE_MS = 60_000;
+  /* Every call to the provider is recorded for `@absolutejs/commerce/health`. */
+  const paymentFor = async (installation: PaymentInstallation) =>
+    watchCommerceProvider("payments", await options.paymentFor(installation));
   const installation = async (ownerKey: string, installationId?: string) => {
     const [row] = await options.db
       .select()
@@ -596,7 +604,10 @@ export const createStorefrontPaymentService = (options: {
     if (!options.webhookEndpointFor)
       throw new StorefrontPaymentError("webhook_management_unavailable");
 
-    return options.webhookEndpointFor(installed);
+    return watchCommerceProvider(
+      "payments",
+      await options.webhookEndpointFor(installed),
+    );
   };
   const normalizedEvents = (events: string[]) =>
     [...new Set(events.map((event) => event.trim()).filter(Boolean))].sort();
@@ -1237,7 +1248,7 @@ export const createStorefrontPaymentService = (options: {
             checkoutIntentId: intent.id,
             ownerKey: input.ownerKey,
           },
-          payment: await options.paymentFor(installed),
+          payment: await paymentFor(installed),
           successUrl: input.successUrl,
         });
         await options.db
@@ -1334,7 +1345,7 @@ export const createStorefrontPaymentService = (options: {
         input.ownerKey,
         input.installationId,
       );
-      const payment = await options.paymentFor(installed);
+      const payment = await paymentFor(installed);
       const verified: PaymentWebhookEvent = payment.verifyEvent
         ? await payment.verifyEvent(input.payload, input.signature)
         : {
@@ -1344,43 +1355,52 @@ export const createStorefrontPaymentService = (options: {
             ),
             kind: "checkout",
           };
-      const providerEventId =
-        verified.kind === "checkout" ? verified.checkout.id : verified.id;
-      const [receipt] = await options.db
-        .insert(commercePaymentWebhookReceipts)
-        .values({
-          event: verified,
-          event_type:
-            verified.kind === "checkout"
-              ? verified.checkout.type
-              : verified.type,
-          installation_id: installed.id,
-          owner_key: input.ownerKey,
-          provider_event_id: providerEventId,
-        })
-        .onConflictDoNothing()
-        .returning({ id: commercePaymentWebhookReceipts.id });
-      const [retained] = receipt
-        ? [{ id: receipt.id }]
-        : await options.db
-            .select({ id: commercePaymentWebhookReceipts.id })
-            .from(commercePaymentWebhookReceipts)
-            .where(
-              and(
-                eq(
-                  commercePaymentWebhookReceipts.installation_id,
-                  installed.id,
+      // Verification is recorded with the provider's calls; this is the rest.
+      try {
+        const providerEventId =
+          verified.kind === "checkout" ? verified.checkout.id : verified.id;
+        const [receipt] = await options.db
+          .insert(commercePaymentWebhookReceipts)
+          .values({
+            event: verified,
+            event_type:
+              verified.kind === "checkout"
+                ? verified.checkout.type
+                : verified.type,
+            installation_id: installed.id,
+            owner_key: input.ownerKey,
+            provider_event_id: providerEventId,
+          })
+          .onConflictDoNothing()
+          .returning({ id: commercePaymentWebhookReceipts.id });
+        const [retained] = receipt
+          ? [{ id: receipt.id }]
+          : await options.db
+              .select({ id: commercePaymentWebhookReceipts.id })
+              .from(commercePaymentWebhookReceipts)
+              .where(
+                and(
+                  eq(
+                    commercePaymentWebhookReceipts.installation_id,
+                    installed.id,
+                  ),
+                  eq(
+                    commercePaymentWebhookReceipts.provider_event_id,
+                    providerEventId,
+                  ),
                 ),
-                eq(
-                  commercePaymentWebhookReceipts.provider_event_id,
-                  providerEventId,
-                ),
-              ),
-            )
-            .limit(1);
-      if (!retained) throw new StorefrontPaymentError("payment_event_invalid");
+              )
+              .limit(1);
+        if (!retained)
+          throw new StorefrontPaymentError("payment_event_invalid");
 
-      return applyReceipt(input.ownerKey, retained.id);
+        const applied = await applyReceipt(input.ownerKey, retained.id);
+        recordCommerceSuccess("webhooks", "process");
+        return applied;
+      } catch (error) {
+        recordCommerceFailure("webhooks", "process", error);
+        throw error;
+      }
     },
     listWebhookReceipts: async (
       ownerKey?: string,
