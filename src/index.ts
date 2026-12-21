@@ -9,6 +9,7 @@ export * from "./core/cart";
 export * from "./core/catalog";
 export * from "./core/checkoutAttempts";
 export * from "./core/decoration";
+export * from "./core/gangSheet";
 export * from "./core/decorationDefaults";
 export * from "./core/discounts";
 export * from "./core/email";
