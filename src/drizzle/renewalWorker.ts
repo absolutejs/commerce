@@ -1,3 +1,8 @@
+import {
+  recordCommerceFailure,
+  recordCommerceSuccess,
+  watchCommerceProvider,
+} from "../healthLog";
 import { and, eq, sql, gt, or, isNull, lte } from "drizzle-orm";
 import {
   commerceRenewalWorkers as workers,
@@ -42,7 +47,10 @@ export async function runRenewalSweep(db: CommerceDb, options: Options) {
   }
   const resolve: Resolve = async (id, provider) => {
     await renew();
-    const service = await options.resolve(id, provider);
+    const service = watchCommerceProvider(
+      "renewals",
+      await options.resolve(id, provider),
+    );
     return {
       readSubscription: (...args) => service.readSubscription(...args),
       applyCredit: service.applyCredit?.bind(service),
@@ -81,7 +89,9 @@ export async function runRenewalSweep(db: CommerceDb, options: Options) {
           },
           await resolve(a.installation_id, a.provider),
         );
-      } catch {
+      } catch (error) {
+        // Held for review, as before; recorded so a provider outage shows.
+        recordCommerceFailure("renewals", "account", error);
         reviews++;
       }
     }
@@ -117,7 +127,10 @@ export async function runRenewalSweep(db: CommerceDb, options: Options) {
         .where(held)
         .returning({ id: workers.owner_key });
       if (!progress) throw Error("Renewal lease expired");
-      if (!next) return { status: "complete", processed, reviews } as const;
+      if (!next) {
+        recordCommerceSuccess("renewals", "sweep");
+        return { status: "complete", processed, reviews } as const;
+      }
       after = next;
     }
   } catch (error) {
@@ -125,6 +138,7 @@ export async function runRenewalSweep(db: CommerceDb, options: Options) {
       .update(workers)
       .set({ token: null, lease_until: null })
       .where(and(scope, eq(workers.token, token)));
+    recordCommerceFailure("renewals", "sweep", error);
     throw error;
   }
 }

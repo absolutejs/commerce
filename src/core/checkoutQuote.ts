@@ -1,3 +1,4 @@
+import { watchCommerceProvider } from "../healthLog";
 import type { PaymentProvider } from "./payment";
 import type { StorefrontCartQuote } from "./storefront";
 
@@ -47,7 +48,10 @@ export async function checkoutQuote(
     successUrl: string;
   },
 ) {
-  const checkout = await options.payment.createCheckout({
+  const checkout = await watchCommerceProvider(
+    "payments",
+    options.payment,
+  ).createCheckout({
     cancelUrl: options.cancelUrl,
     currency: quote.currency,
     idempotencyKey: options.idempotencyKey,

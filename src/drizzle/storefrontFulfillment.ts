@@ -1,3 +1,4 @@
+import { watchCommerceProvider } from "../healthLog";
 import { exposure, undisputed } from "./storefrontDisputes";
 import type {
   FulfillmentOrder,
@@ -538,7 +539,10 @@ export const createStorefrontFulfillmentService = (options: {
         input.ownerKey,
         job.installation_id,
       );
-      const provider = await options.providerFor(installation);
+      const provider = watchCommerceProvider(
+        "fulfillment",
+        await options.providerFor(installation),
+      );
       if (provider.id !== installation.provider) return "conflict";
       result = await read(provider, job);
     } catch {
@@ -851,7 +855,10 @@ export const createStorefrontFulfillmentService = (options: {
       );
       if (!["paid", "fulfillment_submitted"].includes(order.status))
         throw new StorefrontFulfillmentError("order_invalid");
-      const provider = await options.providerFor(installed);
+      const provider = watchCommerceProvider(
+        "fulfillment",
+        await options.providerFor(installed),
+      );
       if (provider.id !== installed.provider)
         throw new StorefrontFulfillmentError("provider_mismatch");
       if (

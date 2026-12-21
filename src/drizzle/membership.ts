@@ -1,3 +1,4 @@
+import { watchCommerceProvider } from "../healthLog";
 import { and, eq, gt, inArray, ne } from "drizzle-orm";
 import {
   commerceMembershipCollections as collections,
@@ -271,7 +272,7 @@ export async function enrollMembershipRenewals(
     return g;
   });
   if (prepared.from) return a.id;
-  const result = await provider.armRenewals({
+  const result = await watchCommerceProvider("renewals", provider).armRenewals({
     ...identity(a),
     priceId: a.price_id,
     currency: limit.currency,
@@ -303,7 +304,9 @@ async function restoreWindow(
 ) {
   const g = a.renewal_guard;
   check(g?.window);
-  await provider.restoreRenewals(identity(a));
+  await watchCommerceProvider("renewals", provider).restoreRenewals(
+    identity(a),
+  );
   await db.transaction(async (tx) => {
     const [current] = await tx
       .select()
@@ -398,7 +401,10 @@ export async function processMembershipRenewal(
     scheduleId: pending?.reference ?? undefined,
   };
   for (let pass = 0; pass < 3; pass++) {
-    const result = await services.inspectRenewal(cycle);
+    const result = await watchCommerceProvider(
+      "renewals",
+      services,
+    ).inspectRenewal(cycle);
     if (!result) return { status: "review" } as const;
     const { status, automatic, failed, paymentPending, ...snapshot } = result;
     check(
@@ -508,7 +514,7 @@ export async function processMembershipRenewal(
         snapshot,
       } as const;
     }
-    await services.advanceRenewal(
+    await watchCommerceProvider("renewals", services).advanceRenewal(
       cycle,
       snapshot,
       status === "draft" ? "finalize" : "release",

@@ -453,6 +453,55 @@ Follows the same shape as `@absolutejs/voice`: a host package holds the
 the [`commerce-adapters`](https://github.com/absolutejs/commerce-adapters)
 monorepo (Apache-2.0).
 
+## Health checks
+
+`@absolutejs/commerce/health` gives `@absolutejs/health` ten described checks. `commerce_checkout` is public; the rest are for the team.
+
+```ts
+import { createHealthChecker } from "@absolutejs/health";
+import {
+  createCommerceHealthChecks,
+  watchCommerceProvider,
+} from "@absolutejs/commerce/health";
+import {
+  auditRenewalWorker,
+  listCatalogSyncSources,
+} from "@absolutejs/commerce/drizzle";
+
+const checker = createHealthChecker({
+  checks: createCommerceHealthChecks({
+    catalog: {
+      sources: () => listCatalogSyncSources(db),
+      staleAfterMs: 86_400_000,
+    },
+    renewals: {
+      audit: (key) => auditRenewalWorker(db, key),
+      ownerKeys: ["shop"],
+    },
+  }),
+});
+
+// Providers the app calls itself:
+const email = watchCommerceProvider("email", createResendEmail(options));
+```
+
+Commerce records the providers it is handed (`paymentFor`, `webhookEndpointFor`, fulfillment `providerFor`, catalog providers, renewal services). A customer's card being declined is the provider working and doesn't count. No message holds an order, customer, amount, address or provider id.
+
+| Check                  | Fails or warns when                                                                                                                                                           |
+| ---------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `commerce_checkout`    | A checkout won't open. A refused key fails at once; 3 in a row, or half of 5 or more, fails.                                                                                  |
+| `commerce_payments`    | Refunds, dispute evidence, checkout lookups or webhook endpoint calls fail.                                                                                                   |
+| `commerce_webhooks`    | 3 payment events in a row fail verification (a wrong signing secret), or applying them fails. A stray forged request doesn't count.                                           |
+| `commerce_fulfillment` | The fulfillment provider fails.                                                                                                                                               |
+| `commerce_catalog`     | Syncs fail. With `catalog`: warns for a source whose last sync failed, one that stopped partway, or one not synced in `staleAfterMs`.                                         |
+| `commerce_inventory`   | Supplier stock lookups or saving them fail.                                                                                                                                   |
+| `commerce_renewals`    | Sweeps or the provider's renewal calls fail. With `renewals`: fails when a merchant's sweep has stalled; warns for overdue memberships, an unfinished sweep or expired holds. |
+| `commerce_email`       | Warns when order emails can't be sent.                                                                                                                                        |
+| `commerce_shipping`    | The carrier fails.                                                                                                                                                            |
+| `commerce_terminal`    | The card reader provider fails.                                                                                                                                               |
+
+Options: `windowMs` (15 min), `failAfter` (3), `graceMs` (2 min), `renewals`, `catalog`, `exclude`, `describe` and `group`. `@absolutejs/health` is an optional peer.
+
 ## v0 — shipping contract
 
 The first slice is the carrier-agnostic shipping interface. Apps program against

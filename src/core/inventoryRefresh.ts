@@ -1,3 +1,4 @@
+import { recordCommerceFailure, watchCommerceProvider } from "../healthLog";
 import type { CatalogSourceProvider, InventoryLevel } from "./catalog";
 import type { SupplierStockObservation } from "./supplierAvailability";
 
@@ -91,13 +92,14 @@ export const refreshSupplierInventory = async (input: {
   )
     return { ...report, status: "unsupported" };
   const concurrency = input.concurrency ?? 3;
+  const provider = watchCommerceProvider("catalog", input.provider);
   if (!Number.isInteger(concurrency) || concurrency < 1 || concurrency > 16)
     throw new RangeError("Inventory concurrency must be between one and 16");
   // Fetch once per run, not once per worker or product. Never cache across runs.
   let snapshot: Map<string, InventoryLevel[]> | undefined;
-  if (input.provider.getCatalogInventory) {
+  if (provider.getCatalogInventory) {
     input.signal?.throwIfAborted();
-    const rows = await input.provider.getCatalogInventory();
+    const rows = await provider.getCatalogInventory();
     input.signal?.throwIfAborted();
     snapshot = new Map();
     for (const row of rows) {
@@ -120,9 +122,9 @@ export const refreshSupplierInventory = async (input: {
       try {
         levels = snapshot
           ? (snapshot.get(product.externalId) ?? [])
-          : input.provider.getProductInventory
-            ? await input.provider.getProductInventory(product.externalId)
-            : await input.provider.getInventory!(wanted);
+          : provider.getProductInventory
+            ? await provider.getProductInventory(product.externalId)
+            : await provider.getInventory!(wanted);
       } catch {
         report.failures.push({
           externalId: product.externalId,
@@ -167,6 +169,7 @@ export const refreshSupplierInventory = async (input: {
         if (observations.length)
           await input.persist(product.externalId, observations);
       } catch (error) {
+        recordCommerceFailure("inventory", "persist", error);
         fatal = error;
         return;
       }
