@@ -20,6 +20,7 @@ export type CommerceHealthSeries =
   | "webhooks";
 
 export type CommerceFailureKind =
+  | "allowance"
   | "busy"
   | "credentials"
   | "down"
@@ -150,14 +151,42 @@ const causesOf = (error: unknown) => {
     link instanceof Object &&
     chain.length < MAX_CAUSES &&
     !chain.includes(link);
-    link = read(link, "cause")
+    link = read(link, "cause") ?? read(link, "detail")
   )
     chain.push(link);
   return chain;
 };
 
+const FAILURE_KINDS: readonly string[] = [
+  "allowance",
+  "busy",
+  "credentials",
+  "declined",
+  "down",
+  "error",
+  "invalid",
+  "rejected",
+  "signature",
+  "timeout",
+];
+
+const isFailureHint = (
+  value: unknown,
+): value is CommerceFailureKind | "declined" =>
+  typeof value === "string" && FAILURE_KINDS.includes(value);
+
+/** What an adapter says its failure means, on the error itself: a plain
+ *  `commerceFailure` property (a kind, or "declined" for a customer's card or
+ *  account being refused, which is the provider working). */
+export type CommerceFailureHint = {
+  commerceFailure?: CommerceFailureKind | "declined";
+};
+
 const kindOf = (error: unknown): CommerceFailureKind | "declined" => {
-  const text = ["name", "code", "message"]
+  const hint = read(error, "commerceFailure");
+  if (isFailureHint(hint)) return hint;
+  // stripe-node names its errors by `type`, not `name`.
+  const text = ["name", "type", "code", "message"]
     .map((name) => read(error, name))
     .filter((part) => typeof part === "string")
     .join(" ");
@@ -179,8 +208,21 @@ const kindOf = (error: unknown): CommerceFailureKind | "declined" => {
     return "credentials";
   if (/StripeRateLimitError|lock_timeout/iu.test(text)) return "busy";
   if (/StripeConnectionError|StripeAPIError/iu.test(text)) return "down";
+  if (
+    /SyntaxError|Unexpected token|is not valid JSON|Unexpected end of JSON/iu.test(
+      text,
+    )
+  )
+    return "invalid";
   if (/StripeInvalidRequestError|StripeIdempotencyError/iu.test(text))
     return "rejected";
+  if (
+    status === 402 ||
+    /insufficient[ _](?:balance|credit|quota)|quota[ _]exceeded|payment required|out of credit/iu.test(
+      text,
+    )
+  )
+    return "allowance";
   if (
     status === 401 ||
     status === 403 ||
@@ -289,7 +331,10 @@ const seriesOf = (
   method: string,
 ): CommerceHealthSeries => {
   if (kind === "payments" && method === "createCheckout") return "checkout";
-  if (/^verify(?:Event|Webhook)$/u.test(method)) return "webhooks";
+  // Payment events, subscription ones included; a fulfillment provider's
+  // parseWebhook stays with its own kind.
+  if (/^verify(?:Event|Webhook|SubscriptionEvent)$/u.test(method))
+    return "webhooks";
   if (kind === "catalog" && /inventory/iu.test(method)) return "inventory";
   return kind;
 };
@@ -304,11 +349,33 @@ const isThenable = (value: unknown): value is PromiseLike<unknown> =>
  * providers it calls directly. Methods run on the provider itself, so private
  * fields keep working; wrapping twice records once.
  */
+/* A provider names itself with `name` (catalog providers already carry
+ * `provider`, terminals `id`), so each one is judged by itself. */
+const providerName = (provider: object) => {
+  for (const field of ["name", "provider", "id"]) {
+    const value: unknown = Reflect.get(provider, field);
+    if (typeof value === "string" && value.trim()) return value.trim();
+  }
+  return undefined;
+};
+
+/** The key a provider's method is recorded under: `stripe/createCheckout`
+ *  when the provider has a name, the method alone when it doesn't. */
+export const commerceProviderKey = (method: string, provider?: string) =>
+  provider ? `${provider}/${method}` : method;
+
+/** The provider a recorded key names, if any. */
+export const commerceKeyProvider = (key: string) => {
+  const at = key.indexOf("/");
+  return at > 0 ? key.slice(0, at) : undefined;
+};
+
 export const watchCommerceProvider = <Provider extends object>(
   kind: CommerceProviderKind,
   provider: Provider,
 ): Provider => {
   if (Reflect.get(provider, WATCHED) === true) return provider;
+  const name = providerName(provider);
   return new Proxy(provider, {
     get: (target, property) => {
       if (property === WATCHED) return true;
@@ -316,25 +383,26 @@ export const watchCommerceProvider = <Provider extends object>(
       if (typeof value !== "function" || typeof property !== "string")
         return value;
       const series = seriesOf(kind, property);
+      const key = commerceProviderKey(property, name);
       return (...args: unknown[]) => {
         let result: unknown;
         try {
           result = Reflect.apply(value, target, args);
         } catch (error) {
-          recordCommerceFailure(series, property, error);
+          recordCommerceFailure(series, key, error);
           throw error;
         }
         if (!isThenable(result)) {
-          recordCommerceSuccess(series, property);
+          recordCommerceSuccess(series, key);
           return result;
         }
         return Promise.resolve(result).then(
           (resolved) => {
-            recordCommerceSuccess(series, property);
+            recordCommerceSuccess(series, key);
             return resolved;
           },
           (error: unknown) => {
-            recordCommerceFailure(series, property, error);
+            recordCommerceFailure(series, key, error);
             throw error;
           },
         );

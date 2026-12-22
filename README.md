@@ -487,6 +487,10 @@ const email = watchCommerceProvider("email", createResendEmail(options));
 
 Commerce records the providers it is handed (`paymentFor`, `webhookEndpointFor`, fulfillment `providerFor`, catalog providers, renewal services). A customer's card being declined is the provider working and doesn't count. No message holds an order, customer, amount, address or provider id.
 
+A provider that has a `name` (catalog providers use `provider`, terminals `id`) is judged by itself and named in the message, so a failing carrier can't hide behind one that works: "Calling the shipping carrier failed (easypost) 3 times in a row". The name is the provider's kind, never an account id.
+
+An adapter says what a failure means with a plain `commerceFailure` property on the error, anywhere in its `cause` chain: `credentials`, `allowance` (a used-up balance, credit or quota), `busy`, `timeout`, `down`, `rejected`, `invalid` (an answer that can't be read), `signature`, or `declined` (a customer's card or account refused, which counts as the provider working). Refused credentials and used-up allowances fail at once; other kinds fail after 3 in a row or half of 5 or more. Without a hint, commerce reads the status, stripe-node's error `type`, and the message.
+
 | Check                  | Fails or warns when                                                                                                                                                           |
 | ---------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `commerce_checkout`    | A checkout won't open. A refused key fails at once; 3 in a row, or half of 5 or more, fails.                                                                                  |

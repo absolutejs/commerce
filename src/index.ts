@@ -27,3 +27,6 @@ export * from "./core/threads";
 export * from "./core/supplierAvailability";
 
 export * from "./core/inventoryRefresh";
+
+// What an adapter says its failure means, read by `@absolutejs/commerce/health`.
+export type { CommerceFailureHint, CommerceFailureKind } from "./healthLog";

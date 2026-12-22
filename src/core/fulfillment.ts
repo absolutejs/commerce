@@ -140,6 +140,9 @@ export type FulfillmentEvent = {
 };
 
 export interface FulfillmentProvider {
+  /** The provider's name ("stripe", "easypost"), so
+   *  `@absolutejs/commerce/health` judges it by itself and names it. */
+  name?: string;
   readonly id: string;
   validateOrder(
     order: FulfillmentOrderRequest,

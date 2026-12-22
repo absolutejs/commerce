@@ -62,6 +62,9 @@ export type TrackResult = {
 
 // The contract every carrier adapter fulfills.
 export type ShippingProvider = {
+  /** The provider's name ("stripe", "easypost"), so
+   *  `@absolutejs/commerce/health` judges it by itself and names it. */
+  name?: string;
   /** Quote all available rates for a parcel between two addresses. */
   rates(input: RateInput): Promise<ShippingRate[]>;
   /** Quote, pick the cheapest rate, and buy a label in one call. */

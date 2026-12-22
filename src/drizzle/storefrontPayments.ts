@@ -1908,8 +1908,9 @@ export const createStorefrontPaymentReconciliation = (options: {
           checkoutIntentId: before.id,
           transactionId: reference,
         });
-      observation = await (
-        await options.readerFor(installed)
+      observation = await watchCommerceProvider(
+        "payments",
+        await options.readerFor(installed),
       ).readSettlement(reference);
     } catch {
       return "unavailable";

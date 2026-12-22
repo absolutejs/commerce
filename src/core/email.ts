@@ -10,6 +10,9 @@ import { fromCents } from "./money";
 export type EmailMessage = { to: string; subject: string; html: string };
 
 export type EmailProvider = {
+  /** The provider's name ("stripe", "easypost"), so
+   *  `@absolutejs/commerce/health` judges it by itself and names it. */
+  name?: string;
   send(message: EmailMessage): Promise<void>;
 };
 

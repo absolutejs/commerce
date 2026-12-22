@@ -172,6 +172,9 @@ export type RenewalSnapshot = MembershipQuote & {
   end: number;
 };
 export type RenewalProvider = {
+  /** The provider's name ("stripe", "easypost"), so
+   *  `@absolutejs/commerce/health` judges it by itself and names it. */
+  name?: string;
   armRenewals: (
     r: Enrollment,
   ) => Promise<{ guardId: string; from: number; itemKey?: string }>;
@@ -752,7 +755,10 @@ async function previewPlan(
     invoiceId: st.invoiceId!,
   };
   check(request.effectiveAt >= request.start);
-  const quote = await provider.previewPlanChange(request);
+  const quote = await watchCommerceProvider(
+    "renewals",
+    provider,
+  ).previewPlanChange(request);
   check(
     Number.isSafeInteger(quote.amount) &&
       quote.amount >= 0 &&
@@ -914,7 +920,10 @@ export async function confirmMembershipChange(
   const { request, quote } = row.proposal;
   const result = await (async () => {
     try {
-      return await provider.submitPlanChange(request, quote);
+      return await watchCommerceProvider("renewals", provider).submitPlanChange(
+        request,
+        quote,
+      );
     } finally {
       if (op) {
         const active = await load(db, s);
@@ -1209,11 +1218,10 @@ export async function reconcileMembership(
   services: MembershipServices,
 ) {
   const a = await load(db, s);
-  const proof = await services.readSubscription(
-    a.subscription_id,
-    a.installation_id,
-    a.provider,
-  );
+  const proof = await watchCommerceProvider(
+    "renewals",
+    services,
+  ).readSubscription(a.subscription_id, a.installation_id, a.provider);
   const nextScope = await db.transaction(async (tx) => {
     const [locked] = await tx
       .select()
@@ -1367,11 +1375,10 @@ export async function auditMemberships(
         a.provider,
       );
       const pending = await pendingChange(db, a);
-      const snapshot = await services.readSubscription(
-        a.subscription_id,
-        a.installation_id,
-        a.provider,
-      );
+      const snapshot = await watchCommerceProvider(
+        "renewals",
+        services,
+      ).readSubscription(a.subscription_id, a.installation_id, a.provider);
       const guard = ready(a);
       check(snapshot.status === "cancelled" || snapshot.guardId === a.id);
       const due = await collection(
@@ -1425,7 +1432,10 @@ export async function reconcileMembershipEvent(
     ) => Promise<string | null>;
   },
 ) {
-  const id = await services.verifySubscriptionEvent(payload, signature);
+  const id = await watchCommerceProvider(
+    "renewals",
+    services,
+  ).verifySubscriptionEvent(payload, signature);
   if (id === null) return null;
   const [a] = await db
     .select()
@@ -1640,8 +1650,9 @@ async function applyAction(
     );
   else {
     check(action.kind === "cancel");
-    await provider.changeMembershipCancellation(r, action.mode);
-    proof = await provider.readSubscription(
+    const watched = watchCommerceProvider("renewals", provider);
+    await watched.changeMembershipCancellation(r, action.mode);
+    proof = await watched.readSubscription(
       r.subscriptionId,
       a.installation_id,
       a.provider,
@@ -1927,9 +1938,10 @@ export function createMembershipSelfService(db: CommerceDb, options: Options) {
       );
       ready(a);
       const actionId = crypto.randomUUID();
-      const { clientSecret, setupId } = await provider.startMembershipCard(
-        await cardRequest(db, a, actionId),
-      );
+      const { clientSecret, setupId } = await watchCommerceProvider(
+        "renewals",
+        provider,
+      ).startMembershipCard(await cardRequest(db, a, actionId));
       await db.transaction(async (tx) => {
         const locked = await lockCustomer(tx, s, input.version, true);
         ready(locked);

@@ -20,6 +20,7 @@ import type {
 import {
   commerceCounts,
   commerceHealthEvents,
+  commerceKeyProvider,
   type CommerceFailureKind,
   type CommerceHealthEvent,
   type CommerceHealthSeries,
@@ -27,7 +28,10 @@ import {
 
 export {
   clearCommerceHealthLog,
+  commerceProviderKey,
   watchCommerceProvider,
+  type CommerceFailureHint,
+  type CommerceFailureKind,
   type CommerceHealthEvent,
   type CommerceProviderKind,
 } from "./healthLog";
@@ -104,8 +108,12 @@ const BROKEN_SHARE = 0.5;
 const ATTEMPTS_TO_JUDGE = 5;
 
 /* These stay until something changes, so one is enough. */
-const LASTING: readonly CommerceHealthEvent["kind"][] = ["credentials"];
+const LASTING: readonly CommerceHealthEvent["kind"][] = [
+  "allowance",
+  "credentials",
+];
 const REASONS: Partial<Record<CommerceFailureKind, string>> = {
+  allowance: ": the provider account's balance, credit or quota is used up",
   busy: ": the provider is rate limiting the calls",
   credentials: ": the provider refuses the key",
   down: ": the provider can't be reached",
@@ -218,6 +226,11 @@ export const createCommerceHealthChecks = (
       successes: parts.reduce((sum, part) => sum + part.counts.ok, 0),
       windowMs,
     };
+    /* "Calling the payment provider failed (stripe)" when it has a name. */
+    const failedFor = (key: string) => {
+      const provider = commerceKeyProvider(key);
+      return provider ? `${words.failed} (${provider})` : words.failed;
+    };
     const stays = worst.find(({ row }) => {
       const last = row.at(-1);
       return last !== undefined && LASTING.includes(last.kind);
@@ -225,18 +238,18 @@ export const createCommerceHealthChecks = (
     if (stays)
       return verdict(
         "fail",
-        `${words.failed}${reason(stays.row.slice(-1))}`,
+        `${failedFor(stays.key)}${reason(stays.row.slice(-1))}`,
         observed,
       );
     const [longest] = worst;
     if (longest && longest.row.length >= failAfter)
       return verdict(
         "fail",
-        `${words.failed} ${times(longest.row.length)} in a row${reason(longest.row)}`,
+        `${failedFor(longest.key)} ${times(longest.row.length)} in a row${reason(longest.row)}`,
         observed,
       );
     const message = (part: (typeof parts)[number]) =>
-      `${words.failed} ${times(part.counts.failed)} ${inWindow}${reason(part.failures)}`;
+      `${failedFor(part.key)} ${times(part.counts.failed)} ${inWindow}${reason(part.failures)}`;
     const broken = parts.find(
       ({ counts, share }) =>
         counts.failed + counts.ok >= ATTEMPTS_TO_JUDGE && share >= BROKEN_SHARE,
