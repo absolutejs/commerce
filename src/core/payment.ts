@@ -342,6 +342,9 @@ export type PaymentWebhookEndpointManager = {
 };
 
 export type PaymentProvider = {
+  /** The provider's name ("stripe", "easypost"), so
+   *  `@absolutejs/commerce/health` judges it by itself and names it. */
+  name?: string;
   readDispute?: (providerDisputeId: string) => Promise<PaymentDispute>;
   createCheckout(input: CreateCheckoutInput): Promise<CheckoutResult>;
   createCoupon(input: CreateCouponInput): Promise<string>;

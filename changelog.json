@@ -5,6 +5,33 @@
 		{
 			"changes": [
 				{
+					"kind": "added",
+					"summary": "Health judges each provider by name (an optional `name` on every provider type) and reads what an adapter says a failure means",
+					"symbols": [
+						"commerceProviderKey",
+						"CommerceFailureHint",
+						"CommerceFailureKind",
+						"EmailProvider",
+						"FulfillmentProvider",
+						"PaymentProvider",
+						"ShippingProvider",
+						"RenewalProvider"
+					]
+				},
+				{
+					"kind": "fixed",
+					"summary": "Health reads stripe-node errors by their type, a used-up balance (402) as lasting, unreadable answers as invalid, and records the provider calls it used to skip",
+					"symbols": [
+						"watchCommerceProvider"
+					]
+				}
+			],
+			"date": "2026-12-22",
+			"version": "0.40.1-beta.86"
+		},
+		{
+			"changes": [
+				{
 					"kind": "removed",
 					"migration": {
 						"instruction": "Import arrangeGangSheet from @absolutejs/commerce-machines/film-layout",
