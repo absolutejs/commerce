@@ -123,7 +123,12 @@ export async function ensureLoyalty(
         .select()
         .from(accounts)
         .where(and(scope(c), eq(accounts.referral_code, target)));
-      if (!ref || ref.customer_id === c.customerId) reject();
+      if (
+        !ref ||
+        ref.customer_id === c.customerId ||
+        ref.customer_id.startsWith("held:")
+      )
+        reject();
     }
     const [created] = await tx
       .insert(accounts)
@@ -596,4 +601,193 @@ export async function restoreDisputeReward(
   }
   await restore(account, earned(r, remaining + won) - earned(r, remaining));
   if (!remaining && parent) await restore(parent, r.referralPoints);
+}
+
+// ---- Counter rewards ----
+// A shop counter identifies a customer by the rewards card on their phone, or
+// by the phone number or email they give. Points for someone without an
+// account are held on that contact until they sign in with it. Spending is
+// only ever done for an account the host has proven: a scanned card, or a
+// code the customer confirmed.
+
+export type LoyaltyContact = { email: string } | { phone: string };
+const HELD = "held:";
+/** The account that holds points for a contact with no customer account. */
+export function heldCustomerId(contact: LoyaltyContact) {
+  if ("email" in contact) {
+    const email = key(contact.email, 320).toLowerCase();
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) reject();
+    return HELD + "email:" + email;
+  }
+  const digits = key(contact.phone, 40).replace(/\D/g, "");
+  if (digits.length < 7 || digits.length > 15) reject();
+  return HELD + "phone:" + digits;
+}
+const CARD_ALPHABET = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+function cardCode() {
+  // 16 characters of Crockford base32: 80 bits, too many to guess.
+  const bytes = crypto.getRandomValues(new Uint8Array(16));
+  return Array.from(bytes, (b) => CARD_ALPHABET[b & 31]).join("");
+}
+function randomReferral() {
+  return "H" + cardCode().slice(0, 11);
+}
+/**
+ * The account's private rewards card code, created on first use. Show it as a
+ * barcode; a scan of it is proof the customer is present.
+ */
+export async function loyaltyCard(db: CommerceDb, c: Customer) {
+  if (key(c.customerId).startsWith(HELD)) reject();
+  return db.transaction(async (tx) => {
+    const a = await lock(tx, customer(c));
+    if (a.card_code) return a.card_code;
+    const card = cardCode();
+    await tx
+      .update(accounts)
+      .set({ card_code: card })
+      .where(eq(accounts.id, a.id));
+    return card;
+  });
+}
+/** A new card code: the old one stops working at once (a lost phone). */
+export async function rotateLoyaltyCard(db: CommerceDb, c: Customer) {
+  if (key(c.customerId).startsWith(HELD)) reject();
+  return db.transaction(async (tx) => {
+    const a = await lock(tx, customer(c));
+    const card = cardCode();
+    await tx
+      .update(accounts)
+      .set({ card_code: card })
+      .where(eq(accounts.id, a.id));
+    return card;
+  });
+}
+/** The account a scanned card belongs to, or null. */
+export async function findLoyaltyByCard(
+  db: CommerceDb,
+  s: Scope & { cardCode: string },
+) {
+  const card = key(s.cardCode, 32).toUpperCase();
+  return (
+    (
+      await db
+        .select()
+        .from(accounts)
+        .where(and(scope(s), eq(accounts.card_code, card)))
+    )[0] ?? null
+  );
+}
+/** Points held for a contact who has no account yet, or null. */
+export function getHeldLoyalty(db: CommerceDb, s: Scope & LoyaltyContact) {
+  return getLoyalty(db, { ...s, customerId: heldCustomerId(s) });
+}
+/**
+ * Points for a counter sale to someone with no account: held on their phone
+ * or email. Retries with the same order reference earn once.
+ */
+export async function awardHeldLoyalty(
+  db: CommerceDb,
+  c: Scope & LoyaltyContact & HostOrderReward,
+) {
+  const held = { ...c, customerId: heldCustomerId(c) };
+  if (!(await getLoyalty(db, held)))
+    await ensureLoyalty(db, { ...held, referralCode: randomReferral() });
+  const result = await awardLoyalty(db, { ...held, referralPoints: 0 });
+  return { points: result.points, replayed: result.replayed };
+}
+/**
+ * Moves points held on a contact into the customer's account. Only call it
+ * once the customer has proven the contact is theirs: a verified sign-in
+ * email, or staff matching the phone to a scanned card. Moving nothing is
+ * not an error.
+ */
+export async function claimHeldLoyalty(
+  db: CommerceDb,
+  c: Customer & { contact: LoyaltyContact },
+) {
+  if (key(c.customerId).startsWith(HELD)) reject();
+  const heldId = heldCustomerId(c.contact);
+  return db.transaction(async (tx) => {
+    const [target] = await tx.select().from(accounts).where(customer(c));
+    const [held] = await tx
+      .select()
+      .from(accounts)
+      .where(customer({ ...c, customerId: heldId }));
+    if (!target) reject();
+    if (!held) return { moved: 0 };
+    // Lock in id order so two claims can never wait on each other.
+    const [first, second] = [target, held].sort((x, y) =>
+      x.id < y.id ? -1 : 1,
+    );
+    const a = await lock(tx, and(scope(c), eq(accounts.id, first!.id)));
+    const b = await lock(tx, and(scope(c), eq(accounts.id, second!.id)));
+    const [to, from] = a.id === target.id ? [a, b] : [b, a];
+    if (!from.points) return { moved: 0 };
+    const [fromState, toState] = [
+      await inspect(tx, from),
+      await inspect(tx, to),
+    ];
+    if (!fromState.matched || fromState.pending || !toState.matched) reject();
+    const moved = from.points,
+      move = crypto.randomUUID();
+    await post(tx, from, "claim-out:" + move, -moved);
+    await post(tx, to, "claim-in:" + move, moved);
+    return { moved };
+  });
+}
+/**
+ * Points taken off a sale at the counter, as money off that sale. Retrying
+ * with the same key returns the first result. The host must have proven the
+ * customer: findLoyaltyByCard, or a code the customer confirmed.
+ */
+export async function spendLoyalty(
+  db: CommerceDb,
+  c: Customer & { idempotencyKey: string; points: number; creditCents: number },
+) {
+  if (key(c.customerId).startsWith(HELD)) reject();
+  const operation = "spend:" + key(c.idempotencyKey),
+    points = count(c.points),
+    cents = count(c.creditCents);
+  return db.transaction(async (tx) => {
+    const a = await lock(tx, customer(c));
+    const [prior] = await tx
+      .select()
+      .from(ledger)
+      .where(and(eq(ledger.account_id, a.id), eq(ledger.operation, operation)));
+    if (prior) {
+      if (prior.delta !== -points || prior.credit_cents !== cents) reject();
+      return { points, creditCents: cents, balance: a.points, replayed: true };
+    }
+    const state = await inspect(tx, a);
+    if (!state.matched || state.pending || a.points < points) reject();
+    await post(tx, a, operation, -points, { credit_cents: cents });
+    return {
+      points,
+      creditCents: cents,
+      balance: a.points - points,
+      replayed: false,
+    };
+  });
+}
+/** Gives back points spent on a sale that was voided. Retries are safe. */
+export async function restoreLoyaltySpend(
+  db: CommerceDb,
+  c: Customer & { idempotencyKey: string },
+) {
+  const spent = "spend:" + key(c.idempotencyKey),
+    undo = "unspend:" + c.idempotencyKey;
+  return db.transaction(async (tx) => {
+    const a = await lock(tx, customer(c));
+    const rows = await tx
+      .select()
+      .from(ledger)
+      .where(eq(ledger.account_id, a.id));
+    const spend = rows.find((r) => r.operation === spent);
+    if (!spend) reject();
+    const points = -spend.delta;
+    if (rows.some((r) => r.operation === undo))
+      return { points, balance: a.points, replayed: true };
+    await post(tx, a, undo, points);
+    return { points, balance: a.points + points, replayed: false };
+  });
 }

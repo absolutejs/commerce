@@ -1591,9 +1591,17 @@ export const commerceLoyaltyAccounts = pgTable(
     referrer_id: uuid(),
     first_order_id: uuid(),
     points: bigint({ mode: "number" }).notNull().default(0),
+    // The private code on the customer's rewards card, scanned at a counter.
+    // Never the referral code: that one is shared, and spending needs proof.
+    card_code: varchar({ length: 32 }),
     created_at: timestamp({ withTimezone: true }).notNull().defaultNow(),
   },
   (t) => [
+    uniqueIndex("commerce_loyalty_card_code_idx").on(
+      t.owner_key,
+      t.currency,
+      t.card_code,
+    ),
     uniqueIndex("commerce_loyalty_customer_idx").on(
       t.owner_key,
       t.currency,

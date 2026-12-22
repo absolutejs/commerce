@@ -389,7 +389,17 @@ export {
   resolveLoyaltyReview,
   auditLoyalty,
   awardLoyalty,
+  awardHeldLoyalty,
+  claimHeldLoyalty,
+  findLoyaltyByCard,
+  getHeldLoyalty,
+  heldCustomerId,
+  loyaltyCard,
+  restoreLoyaltySpend,
+  rotateLoyaltyCard,
+  spendLoyalty,
   type HostOrderReward,
+  type LoyaltyContact,
   type LoyaltyReward,
 } from "./loyalty";
 // ---- Web Push subscriptions ----

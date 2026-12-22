@@ -5,6 +5,58 @@
 		{
 			"changes": [
 				{
+					"kind": "changed",
+					"summary": "An account holding a walk-in's points can never be named as a referrer",
+					"symbols": [
+						"ensureLoyalty"
+					]
+				},
+				{
+					"kind": "added",
+					"summary": "Counter rewards: each account gets a private rewards card code to scan at a shop counter, separate from its shared referral code",
+					"symbols": [
+						"loyaltyCard",
+						"rotateLoyaltyCard",
+						"findLoyaltyByCard"
+					]
+				},
+				{
+					"kind": "changed",
+					"summary": "Loyalty account rows carry card_code, the private rewards card code, null until the card is first shown",
+					"symbols": [
+						"getLoyalty",
+						"listLoyalty",
+						"assignLoyalty",
+						"commerceLoyaltyAccounts",
+						"commerceDrizzleSchema"
+					]
+				},
+				{
+					"kind": "added",
+					"summary": "Points can be taken off a counter sale as money off, once per key, and given back once if the sale is voided",
+					"symbols": [
+						"spendLoyalty",
+						"restoreLoyaltySpend"
+					]
+				},
+				{
+					"kind": "added",
+					"summary": "Points from a counter sale to someone with no account are held on their phone or email, and move into the account they later prove is theirs",
+					"symbols": [
+						"awardHeldLoyalty",
+						"getHeldLoyalty",
+						"claimHeldLoyalty",
+						"heldCustomerId",
+						"LoyaltyContact"
+					]
+				}
+			],
+			"date": "2026-12-22",
+			"version": "0.40.1-beta.89"
+		},
+		{
+			"changes": [
+				{
 					"kind": "added",
 					"summary": "redeemLoyalty takes an optional code the customer can type and a recipient email for the store credit it issues",
 					"symbols": [
