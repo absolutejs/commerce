@@ -263,8 +263,9 @@ export async function award(tx: CommerceDb, o: Order, r: Snapshot | null) {
   const total = o.amount_cents + o.gift_card_cents;
   if (!r || !total) return;
   const { account, parent } = await participants(tx, o, r);
+  const taken = await firstOrderTaken(tx, account);
   await post(tx, account, "earn:" + o.id, earned(r, total), { order_id: o.id });
-  if (!account.first_order_id) {
+  if (!taken) {
     await tx
       .update(accounts)
       .set({ first_order_id: o.id })
@@ -274,6 +275,105 @@ export async function award(tx: CommerceDb, o: Order, r: Snapshot | null) {
         order_id: o.id,
       });
   }
+}
+const FIRST_ORDER = "first-order:";
+// Whether this account's one referral-eligible order is already settled,
+// through Commerce checkout or a host-recorded order.
+async function firstOrderTaken(tx: CommerceDb, a: Account) {
+  if (a.first_order_id) return true;
+  const [marker] = await tx
+    .select({ id: ledger.id })
+    .from(ledger)
+    .where(
+      and(
+        eq(ledger.account_id, a.id),
+        sql`${ledger.operation} like ${FIRST_ORDER + "%"}`,
+      ),
+    );
+  return !!marker;
+}
+export type HostOrderReward = {
+  /** The host's stable reference for the paid order: retries reuse it. */
+  orderRef: string;
+  /** What the customer paid for the order, in minor units. */
+  spendCents: number;
+  unitCents: number;
+  pointsPerUnit: number;
+  /** Points for the referrer on the account's first order; 0 when the host
+   *  rewards referrals another way. */
+  referralPoints?: number;
+};
+/**
+ * Points for an order the host records and settles itself, outside Commerce
+ * checkout. Retrying with the same order reference returns the first result.
+ * The account's first such order consumes referral eligibility once, across
+ * host and Commerce orders; `referrer` says who referred them, so a host that
+ * rewards referrals with store credit can issue it exactly when
+ * `firstOrder` is true and `replayed` is false.
+ */
+export async function awardLoyalty(
+  db: CommerceDb,
+  c: Customer & HostOrderReward,
+) {
+  const ref = key(c.orderRef, 200),
+    unit = count(c.unitCents),
+    per = count(c.pointsPerUnit, 1, 1000000),
+    bonus = count(c.referralPoints ?? 0, 0),
+    spend = count(c.spendCents, 0, Number.MAX_SAFE_INTEGER);
+  return db.transaction(async (tx) => {
+    const account = await lock(tx, customer(c));
+    const earnOp = "earn:host:" + ref;
+    const [prior] = await tx
+      .select()
+      .from(ledger)
+      .where(
+        and(eq(ledger.account_id, account.id), eq(ledger.operation, earnOp)),
+      );
+    const referrerOf = async () => {
+      if (!account.referrer_id) return null;
+      const [parent] = await tx
+        .select()
+        .from(accounts)
+        .where(and(scope(c), eq(accounts.id, account.referrer_id)));
+      return parent
+        ? { customerId: parent.customer_id, referralCode: parent.referral_code }
+        : null;
+    };
+    if (prior) {
+      const [marker] = await tx
+        .select({ id: ledger.id })
+        .from(ledger)
+        .where(
+          and(
+            eq(ledger.account_id, account.id),
+            eq(ledger.operation, FIRST_ORDER + ref),
+          ),
+        );
+      return {
+        points: prior.delta,
+        firstOrder: !!marker,
+        referrer: marker ? await referrerOf() : null,
+        replayed: true,
+      };
+    }
+    const points = Math.floor(spend / unit) * per;
+    const taken = await firstOrderTaken(tx, account);
+    await post(tx, account, earnOp, points);
+    if (taken)
+      return { points, firstOrder: false, referrer: null, replayed: false };
+    const current = await lock(tx, customer(c));
+    await post(tx, current, FIRST_ORDER + ref, 0);
+    const referrer = await referrerOf();
+    if (referrer && bonus) {
+      // Child before parent, as everywhere else.
+      const parent = await lock(
+        tx,
+        and(scope(c), eq(accounts.id, account.referrer_id!)),
+      );
+      await post(tx, parent, "referral:host:" + ref, bonus);
+    }
+    return { points, firstOrder: true, referrer, replayed: false };
+  });
 }
 export async function reverseReward(
   tx: CommerceDb,

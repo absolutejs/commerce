@@ -6,6 +6,20 @@
 			"changes": [
 				{
 					"kind": "added",
+					"summary": "Points for orders the host records and settles itself (awardLoyalty): retry-safe per order reference, and the first order names the referrer so a host can reward referrals its own way",
+					"symbols": [
+						"awardLoyalty",
+						"HostOrderReward"
+					]
+				}
+			],
+			"date": "2026-12-22",
+			"version": "0.40.1-beta.87"
+		},
+		{
+			"changes": [
+				{
+					"kind": "added",
 					"summary": "Health judges each provider by name (an optional `name` on every provider type) and reads what an adapter says a failure means",
 					"symbols": [
 						"commerceProviderKey",

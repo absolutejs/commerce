@@ -388,6 +388,8 @@ export {
   reviewLoyalty,
   resolveLoyaltyReview,
   auditLoyalty,
+  awardLoyalty,
+  type HostOrderReward,
   type LoyaltyReward,
 } from "./loyalty";
 // ---- Web Push subscriptions ----
