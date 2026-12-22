@@ -15,6 +15,7 @@ async function setup() {
     schema.commerceLoyaltyAccounts,
     schema.commerceLoyaltyLedger,
     schema.commerceGiftCards,
+    schema.commerceGiftCardLedger,
   ]) {
     const { name, columns, indexes } = getTableConfig(table);
     const defs = columns.map((c) => {
@@ -144,4 +145,27 @@ test("an order refuses a customer without an account", async () => {
       spendCents: 100,
     }),
   ).rejects.toThrow();
+});
+
+test("redeemed points can carry a code the customer can type", async () => {
+  const db = await setup();
+  const buyer = { ...shop, customerId: "buyer" };
+  await schema.ensureLoyalty(db, { ...buyer, referralCode: "BUYER" });
+  await schema.awardLoyalty(db, {
+    ...buyer,
+    ...reward,
+    orderRef: "big",
+    spendCents: 50000,
+  });
+  const card = await schema.redeemLoyalty(db, {
+    ...buyer,
+    points: 500,
+    creditCents: 500,
+    idempotencyKey: "redeem-1",
+    code: "GIFT-READABLE1",
+    recipientEmail: "buyer@example.com",
+  });
+  expect(card.code).toBe("GIFT-READABLE1");
+  expect(card.recipient_email).toBe("buyer@example.com");
+  expect((await schema.getLoyalty(db, buyer))?.points).toBe(0);
 });

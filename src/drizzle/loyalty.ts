@@ -182,7 +182,14 @@ export async function assignLoyalty(
 }
 export async function redeemLoyalty(
   db: CommerceDb,
-  c: Customer & { idempotencyKey: string; points: number; creditCents: number },
+  c: Customer & {
+    idempotencyKey: string;
+    points: number;
+    creditCents: number;
+    /** A code the customer can type; random when omitted. Globally unique. */
+    code?: string;
+    recipientEmail?: string | null;
+  },
 ) {
   const operation = "redeem:" + key(c.idempotencyKey),
     points = count(c.points),
@@ -218,8 +225,9 @@ export async function redeemLoyalty(
     const card = await issueGiftCard(tx, {
       ownerKey: c.ownerKey,
       currency: c.currency,
-      code: crypto.randomUUID(),
+      code: c.code ?? crypto.randomUUID(),
       cents,
+      recipientEmail: c.recipientEmail ?? null,
     });
     await post(tx, a, operation, -points, {
       card_id: card.id,
