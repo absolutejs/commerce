@@ -5,6 +5,19 @@
 		{
 			"changes": [
 				{
+					"kind": "fixed",
+					"summary": "A cancellation refused because the order had shipped no longer blocks the refund of a later return",
+					"symbols": [
+						"createStorefrontOrderService"
+					]
+				}
+			],
+			"date": "2026-12-27",
+			"version": "0.40.1-beta.90"
+		},
+		{
+			"changes": [
+				{
 					"kind": "changed",
 					"summary": "An account holding a walk-in's points can never be named as a referrer",
 					"symbols": [

@@ -881,7 +881,17 @@ export const createStorefrontOrderService = (options: {
           .select()
           .from(commerceStorefrontOrderActions)
           .where(eq(commerceStorefrontOrderActions.order_id, order.id));
-        const actions = history.filter((a) => a.status !== "withdrawn");
+        // A cancellation refused before any refund moved no money, so it
+        // must not hold up or shrink a later return.
+        const actions = history.filter(
+          (a) =>
+            a.status !== "withdrawn" &&
+            !(
+              a.type === "cancel_refund" &&
+              a.status === "rejected" &&
+              ["requested", "cancelling_fulfillment"].includes(a.phase)
+            ),
+        );
         const known = history.find(
           (a) => a.idempotency_key === input.idempotencyKey,
         );
