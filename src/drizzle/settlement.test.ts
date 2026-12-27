@@ -1227,6 +1227,33 @@ async function inventoryScenario({
   await expect(
     partial.requestRefund({ ...refund, reason: " " }),
   ).rejects.toThrow();
+  // A cancellation refused because the order had shipped keeps its record and
+  // does not block the return's refund.
+  const {
+    commerceStorefrontOrders: placed,
+    commerceStorefrontFulfillmentJobs,
+  } = schema;
+  await db
+    .update(placed)
+    .set({ status: "fulfillment_submitted" })
+    .where(eq(placed.id, original.id));
+  await db
+    .update(commerceStorefrontFulfillmentJobs)
+    .set({ status: "complete" })
+    .where(eq(commerceStorefrontFulfillmentJobs.order_id, original.id));
+  await partial.requestCancellation({
+    ownerKey,
+    orderId: original.id,
+    requestedBy: "customer",
+    reason: "changed my mind",
+    idempotencyKey: "too-late",
+  });
+  expect((await partial.runActionCycle("ops"))[0].status).toBe("rejected");
+  const [shipped] = await db
+    .select()
+    .from(placed)
+    .where(eq(placed.id, original.id));
+  expect(shipped.status).toBe("fulfilled");
   await partial.requestRefund(refund);
   await care.addCustomerMessage({
     ownerKey,
