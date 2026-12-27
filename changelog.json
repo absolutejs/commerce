@@ -6,6 +6,19 @@
 			"changes": [
 				{
 					"kind": "fixed",
+					"summary": "The guard against two jobs sharing one supplier order now also works when Bun SQL stores the request as a JSON string",
+					"symbols": [
+						"createStorefrontFulfillmentService"
+					]
+				}
+			],
+			"date": "2026-12-27",
+			"version": "0.40.1-beta.91"
+		},
+		{
+			"changes": [
+				{
+					"kind": "fixed",
 					"summary": "A cancellation refused because the order had shipped no longer blocks the refund of a later return",
 					"symbols": [
 						"createStorefrontOrderService"

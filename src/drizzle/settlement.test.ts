@@ -1,4 +1,4 @@
-import { eq } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
 import { expect, test } from "bun:test";
 import { PGlite } from "@electric-sql/pglite";
 import { drizzle } from "drizzle-orm/pglite";
@@ -702,6 +702,11 @@ test(
         provider_session_id: "different",
       });
       await db.insert(jobs).values({ order_id: other, payload: {} });
+      // Bun SQL stores a portable JSON parameter as a JSON string.
+      await db
+        .update(jobs)
+        .set({ request: sql`to_jsonb(${jobs.request}::text)` })
+        .where(eq(jobs.id, input.jobId));
       expect((await routed.runCycle("two"))[0]?.status).toBe("failed");
       expect(submitted()).toBe(1);
     }),

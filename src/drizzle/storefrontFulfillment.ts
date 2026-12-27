@@ -283,7 +283,8 @@ export const createStorefrontFulfillmentService = (options: {
           eq(jobs.installation_id, installationId),
           ne(jobs.id, jobId),
           or(
-            sql`${jobs.request}->>'externalOrderId' = ${reference}`,
+            // Bun SQL can wrap a portable JSON parameter as a JSON string.
+            sql`(case when jsonb_typeof(${jobs.request})='string' then (${jobs.request}#>>'{}')::jsonb else ${jobs.request} end)->>'externalOrderId' = ${reference}`,
             providerId ? eq(jobs.provider_order_id, providerId) : undefined,
           ),
         ),
