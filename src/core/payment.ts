@@ -380,3 +380,31 @@ export type PaymentProvider = {
   ): Promise<PaymentWebhookEvent>;
   verifyWebhook(payload: string, signature: string): Promise<WebhookEvent>;
 };
+
+// Native schedules are separate from proof that a particular cycle was paid.
+export type RecurringScheduleInput = {
+  idempotencyKey: string;
+  customerId: string;
+  cardId: string;
+  name: string;
+  amountCents: number;
+  interval: NonNullable<CreateCheckoutInput["recurringInterval"]>;
+  start: string;
+  end: string;
+  maxPayments: number;
+};
+export type RecurringSchedule = Omit<
+  RecurringScheduleInput,
+  "idempotencyKey"
+> & {
+  id: string;
+  next: string | null;
+  last: string | null;
+};
+export interface RecurringScheduleProvider {
+  createSchedule(input: RecurringScheduleInput): Promise<RecurringSchedule>;
+  retrieveSchedule(
+    customerId: string,
+    scheduleId: string,
+  ): Promise<RecurringSchedule>;
+}

@@ -180,3 +180,21 @@ describe("storefront cart", () => {
     });
   });
 });
+
+it("forwards embedded UI and return URL to the payment adapter", async () => {
+  await createStorefrontCheckout({
+    input: [line],
+    storefront: storefront(),
+    cancelUrl: "https://shop.test/cancel",
+    successUrl: "https://shop.test/return",
+    uiMode: "elements",
+    idempotencyKey: "intent",
+    payment: {
+      async createCheckout(input) {
+        expect(input.uiMode).toBe("elements");
+        expect(input.returnUrl).toBe("https://shop.test/return");
+        return { id: "checkout", url: null, clientSecret: "token" };
+      },
+    },
+  });
+});

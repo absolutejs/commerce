@@ -300,6 +300,7 @@ export const createStorefrontCheckout = async (options: {
   payment: Pick<PaymentProvider, "createCheckout">;
   storefront: PublishedStorefront;
   successUrl: string;
+  uiMode?: "hosted" | "embedded" | "elements";
 }): Promise<{ checkout: CheckoutResult; quote: StorefrontCartQuote }> => {
   if ("giftCard" in options || "giftCards" in options)
     throw new StorefrontCartError("gift_card_unavailable");
