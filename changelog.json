@@ -6,6 +6,31 @@
 			"changes": [
 				{
 					"kind": "added",
+					"summary": "Providers can describe bounded recurring schedules independently of paid orders",
+					"symbols": [
+						"RecurringSchedule",
+						"RecurringScheduleInput",
+						"RecurringScheduleProvider"
+					]
+				},
+				{
+					"kind": "changed",
+					"summary": "Storefront checkout accepts embedded payment modes and MiCamp recovery checks the live merchant and order reference",
+					"symbols": [
+						"createStorefrontCheckout",
+						"createStorefrontPaymentService",
+						"CheckoutSettlement",
+						"createStorefrontPaymentReconciliation"
+					]
+				}
+			],
+			"date": "2026-12-29",
+			"version": "0.40.1-beta.93"
+		},
+		{
+			"changes": [
+				{
+					"kind": "added",
 					"summary": "Ship offline commerce diagnostics through the ./diagnostics export for Doctor 0.147.0 and later."
 				}
 			],

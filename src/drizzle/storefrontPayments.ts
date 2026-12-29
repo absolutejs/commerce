@@ -1092,6 +1092,7 @@ export const createStorefrontPaymentService = (options: {
         ownerKey: string;
         storefront: PublishedStorefront;
         successUrl: string;
+        uiMode?: "hosted" | "embedded" | "elements";
       },
       reward?: LoyaltyReward,
     ) => {
@@ -1149,6 +1150,9 @@ export const createStorefrontPaymentService = (options: {
               reward,
             );
       const requestDigest = storefrontCheckoutRequestDigest({
+        ...(input.uiMode && input.uiMode !== "hosted"
+          ? { uiMode: input.uiMode }
+          : {}),
         ...(loyalty ? { loyalty } : {}),
         ...(giftCard ? { giftCard } : {}),
         ...(discountCode === undefined ? {} : { discountCode }),
@@ -1250,6 +1254,7 @@ export const createStorefrontPaymentService = (options: {
           },
           payment: await paymentFor(installed),
           successUrl: input.successUrl,
+          uiMode: input.uiMode,
         });
         await options.db
           .update(commerceCheckoutIntents)
@@ -1797,7 +1802,7 @@ export type CheckoutSettlement = {
     | "ambiguous"
     | "missing"
     | "unavailable";
-  provider: "stripe" | "nmi";
+  provider: "stripe" | "nmi" | "micamp";
   reference?: string;
   merchantOrderId?: string;
   ownerKey?: string;
@@ -1845,7 +1850,9 @@ export const createStorefrontPaymentReconciliation = (options: {
     installation: PaymentInstallation,
   ) => Promise<CheckoutSettlementReader>;
   /** Explicitly bind a white-label installation to the NMI protocol. */
-  providerFor?: (installation: PaymentInstallation) => "stripe" | "nmi";
+  providerFor?: (
+    installation: PaymentInstallation,
+  ) => "stripe" | "nmi" | "micamp";
   nmiOrderIdFor?: (
     input: Target & { transactionId: string },
   ) => Promise<string>;
@@ -1896,7 +1903,8 @@ export const createStorefrontPaymentReconciliation = (options: {
     if (action && action.expectedReference !== reference) return "conflict";
     const provider =
       options.providerFor?.(installed) ?? installed.provider.toLowerCase();
-    if (provider !== "stripe" && provider !== "nmi") return "unavailable";
+    if (provider !== "stripe" && provider !== "nmi" && provider !== "micamp")
+      return "unavailable";
     let observation: CheckoutSettlement;
     let expected = input.checkoutIntentId;
     const started = Date.now();
@@ -1924,7 +1932,7 @@ export const createStorefrontPaymentReconciliation = (options: {
       observation.state === "ambiguous" ||
       observation.reference !== reference ||
       observation.merchantOrderId !== expected ||
-      (provider === "stripe" &&
+      ((provider === "stripe" || provider === "micamp") &&
         (observation.ownerKey !== input.ownerKey || observation.live !== true))
     )
       return "conflict";

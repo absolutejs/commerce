@@ -46,6 +46,7 @@ export async function checkoutQuote(
     metadata?: Record<string, string>;
     payment: Pick<PaymentProvider, "createCheckout">;
     successUrl: string;
+    uiMode?: "hosted" | "embedded" | "elements";
   },
 ) {
   const checkout = await watchCommerceProvider(
@@ -63,7 +64,10 @@ export async function checkoutQuote(
     },
     shipping: { countries: ["US"], mode: "collect" },
     successUrl: options.successUrl,
-    uiMode: "hosted",
+    uiMode: options.uiMode ?? "hosted",
+    ...(options.uiMode && options.uiMode !== "hosted"
+      ? { returnUrl: options.successUrl }
+      : {}),
   });
 
   return { checkout, quote };

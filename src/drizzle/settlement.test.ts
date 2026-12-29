@@ -3721,3 +3721,51 @@ test("payment events and checkouts are recorded for the health checks", () =>
     expect(fixed.observed).toMatchObject({ applied: 1, verified: 1 });
     clearCommerceHealthLog();
   }));
+
+test(
+  "MiCamp recovery requires a live owner-bound settlement",
+  () =>
+    fixture(
+      async ({
+        db,
+        installs,
+        ownerKey,
+        installationId,
+        checkoutIntentId,
+        jobs,
+      }) => {
+        await db.update(installs).set({ provider: "micamp" });
+        const action = {
+          ownerKey,
+          installationId,
+          checkoutIntentId,
+          expectedReference: "cs_test",
+          operatorId: "operator",
+        };
+        const current: CheckoutSettlement = {
+          provider: "micamp",
+          state: "paid",
+          paymentId: "235",
+          merchantOrderId: checkoutIntentId,
+          reference: "cs_test",
+          amountCents: 500,
+          currency: "USD",
+          ownerKey,
+          live: false,
+        };
+        const service = createStorefrontPaymentReconciliation({
+          db,
+          allowRecovery: true,
+          readerFor: async () => ({ readSettlement: async () => current }),
+        });
+        expect(await service.recover(action)).toBe("conflict");
+        current.live = true;
+        current.ownerKey = "foreign";
+        expect(await service.recover(action)).toBe("conflict");
+        current.ownerKey = ownerKey;
+        await service.recover(action);
+        expect(await db.select().from(jobs)).toHaveLength(1);
+      },
+    ),
+  30000,
+);
